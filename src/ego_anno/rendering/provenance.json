@@ -1,0 +1,33 @@
+{
+  "schema": "ego-anno-renderer-provenance/v1",
+  "source_repository": "DexGEM-Lab/anneal-sdk",
+  "source_commit": "2ba840be88c383a0c2b69903853f6b990dc51785",
+  "snapshot_policy": "The overlay and Cosmos converter derive from source snapshots; local changes add cosmos-e2e-result/v2 dispatch, cosmos-handhead-window/v1 native decoding (decode156.py), three-pane layout and AR labels (ego-anno-ar-labels/v1 sidecar and raw ar-wgo.json arrays). body_pane.py originates in this client. Version 0.6.2 removed anthropometric body inference; the static pane draws only supplied camera/hand geometry and an explicit body-unavailable notice. Version 0.6.3 batches mesh shading, avoids unused opaque canvas copies, reuses the static follow background and draws calibration notices after cropping. Version 0.7.0 adds pure-NumPy decode156.py (SVD wrists + Gram-Schmidt camera9 SE(3) chaining), CosmosHandHeadWindowDocument auto-intrinsics extraction, and raw ar-wgo.json label rendering. labels.py originates in this client and defines the sidecar contract and render identity, including recipe version 3 for the unclipped-notice pixel recipe. Published 0.6.2/recipe-2 artifacts remain immutable. The serving worker imports this SDK; offline surface parity requires the same licensed external asset bytes and rendering inputs/dependencies. No runtime checkout, weights, fonts, videos or other model assets are included or required for skeleton rendering.",
+  "files": [
+    {
+      "source_path": "vendored renderer snapshot (render_ego_json_overlay.py)",
+      "vendored_path": "render_ego_json_overlay.py",
+      "sha256": "37a0013fa8bed7bcb042099f6d08763e0935aae04d6c99070288fb57620c5a11"
+    },
+    {
+      "source_path": "vendored renderer snapshot (cosmos_e2e.py)",
+      "vendored_path": "cosmos_e2e.py",
+      "sha256": "48bbc6eda8e4766b080ca934f63affa8a652bb4e2e6be4dff9298b5239aca20f"
+    },
+    {
+      "source_path": "originates in this client (measured camera/hand inspection pane)",
+      "vendored_path": "body_pane.py",
+      "sha256": "51705db61f18a6a5d8059246ec2c7e28ee7d3a685559c14ad30bddeb287403bc"
+    },
+    {
+      "source_path": "originates in this client (AR label contract module)",
+      "vendored_path": "labels.py",
+      "sha256": "d0fc6edbc7aa42f29bdf247ff10697249c542ef6108118f65d1052b6e50d11fa"
+    },
+    {
+      "source_path": "originates in this client (pure-NumPy handhead156 decoder)",
+      "vendored_path": "decode156.py",
+      "sha256": "83f96bb4c596f3595d8c45700c8a06d4291c82b36c6f6b7af4b4affaa4b71324"
+    }
+  ]
+}
