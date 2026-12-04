@@ -1,0 +1,62 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test-and-build:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.10", "3.12"]
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Install system ffmpeg
+        run: |
+          if ! command -v ffmpeg >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends ffmpeg
+          fi
+          ffmpeg -version | head -n 1
+
+      - name: Install package with render extras and test tools
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e ".[render]" pytest build
+
+      - name: Run pytest
+        run: pytest -q
+
+      - name: Build wheel and sdist
+        if: matrix.python-version == '3.12'
+        run: |
+          python -m build --outdir dist
+          ls -la dist
+
+      - name: Smoke-test built wheel in clean virtualenv
+        if: matrix.python-version == '3.12'
+        run: |
+          python -m venv /tmp/wheel-smoke
+          /tmp/wheel-smoke/bin/pip install --no-deps dist/*.whl
+          /tmp/wheel-smoke/bin/python -c "import ego_anno; print(ego_anno.__version__)"
+          /tmp/wheel-smoke/bin/ego-anno --help >/dev/null
+          /tmp/wheel-smoke/bin/anneal --help >/dev/null
