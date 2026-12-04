@@ -1,0 +1,105 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-publish:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Verify tag matches package version
+        env:
+          TAG_NAME: ${{ github.ref_name }}
+        run: |
+          python - <<'PY'
+          import os
+          import re
+          import tomllib
+          from pathlib import Path
+
+          tag = os.environ["TAG_NAME"]
+          if not tag.startswith("v"):
+              raise SystemExit(f"Expected tag starting with 'v', got: {tag!r}")
+          tag_version = tag[1:]
+
+          pyproject = tomllib.loads(Path("pyproject.toml").read_text(encoding="utf-8"))
+          pkg_version = pyproject["project"]["version"]
+          if pkg_version != tag_version:
+              raise SystemExit(
+                  f"Tag {tag!r} ({tag_version}) does not match pyproject.toml version {pkg_version!r}"
+              )
+
+          init_text = Path("src/ego_anno/__init__.py").read_text(encoding="utf-8")
+          match = re.search(r'^__version__\s*=\s*["\']([^"\']+)["\']', init_text, re.MULTILINE)
+          if not match or match.group(1) != tag_version:
+              found = match.group(1) if match else None
+              raise SystemExit(
+                  f"Tag {tag!r} ({tag_version}) does not match src/ego_anno/__init__.py __version__={found!r}"
+              )
+
+          print(f"Verified tag {tag} matches package version {pkg_version}")
+          PY
+
+      - name: Install system ffmpeg
+        run: |
+          if ! command -v ffmpeg >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends ffmpeg
+          fi
+          ffmpeg -version | head -n 1
+
+      - name: Install package with render extras and test tools
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e ".[render]" pytest build
+
+      - name: Run full pytest suite
+        run: pytest -q
+
+      - name: Build wheel, sdist, and SHA256SUMS
+        run: |
+          rm -rf dist
+          python -m build --outdir dist
+          (
+            cd dist
+            sha256sum -- *.whl *.tar.gz > SHA256SUMS
+            cat SHA256SUMS
+            sha256sum -c SHA256SUMS
+          )
+
+      - name: Smoke-test built wheel in clean virtualenv
+        run: |
+          python -m venv /tmp/wheel-smoke
+          /tmp/wheel-smoke/bin/pip install --no-deps dist/*.whl
+          /tmp/wheel-smoke/bin/python -c "import ego_anno; print(ego_anno.__version__)"
+          /tmp/wheel-smoke/bin/ego-anno --help >/dev/null
+          /tmp/wheel-smoke/bin/anneal --help >/dev/null
+
+      - name: Publish or update GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG_NAME: ${{ github.ref_name }}
+        run: |
+          if gh release view "${TAG_NAME}" >/dev/null 2>&1; then
+            gh release upload "${TAG_NAME}" dist/*.whl dist/*.tar.gz dist/SHA256SUMS --clobber
+          else
+            gh release create "${TAG_NAME}" \
+              dist/*.whl dist/*.tar.gz dist/SHA256SUMS \
+              --title "Anneal Python SDK ${TAG_NAME}" \
+              --verify-tag \
+              --generate-notes
+          fi
