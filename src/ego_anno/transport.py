@@ -19,7 +19,7 @@ MAX_ATTEMPTS = 10
 MAX_OBJECT_BYTES = 64 * 1024 * 1024
 MAX_RESPONSE_BYTES = 1024 * 1024
 MAX_HEAD_BYTES = 64 * 1024
-_COS_HOST = re.compile(r"[a-z0-9-]+\.cos\.[a-z0-9-]+\.myqcloud\.com")
+_COS_HOST = re.compile(r"[a-z0-9-]+\.cos\.ap-beijing\.myqcloud\.com")
 _CODE = re.compile(r"[a-z][a-z0-9_]{0,127}")
 
 
@@ -286,7 +286,7 @@ def lease_response(conn):
 
 
 def cos_address(url, method):
-    """Only public-CA COS grants with known signed headers may leave."""
+    """Only public-CA COS Beijing grants with known signed headers may leave."""
     try:
         parsed = urlsplit(url)
         valid = (parsed.scheme == "https" and parsed.hostname

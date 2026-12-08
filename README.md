@@ -1,35 +1,36 @@
-# ego-anno / anneal client 0.7.0
+# ego-anno / anneal client 0.8.0
+
+> **Read-only release mirror**: This repository (`DexGEM-Lab/anneal-sdk`) is an automated read-only release mirror generated from Anneal's single-source SDK package.
+>
+> - Install wheel from GitHub Releases: `python3 -m pip install "https://github.com/DexGEM-Lab/anneal-sdk/releases/download/v0.8.0/ego_anno_client-0.8.0-py3-none-any.whl"`
+> - Or clone and install: `git clone https://github.com/DexGEM-Lab/anneal-sdk.git && cd anneal-sdk && python3 -m pip install .`
+> - See [`NOTICE.md`](./NOTICE.md) for mirror policy.
 
 Python 3.8+ SDK and CLI (`ego-anno` or its alias `anneal`) for **Anneal's unified E2E AR+DM annotation service** and local offline visualization.
 
-Every active account and Web API key with annotation credits uses this same service. Submission, polling, and artifact downloads use only the Python standard library; no private repository, Kit directory, model/GPU dependency, or FFmpeg installation is required to submit.
+Every active account and Web API key with annotation credits uses this same service. Submission, polling, and artifact downloads use only the Python standard library; no private repository, Kit directory, or model/GPU dependency is required to submit. When system `ffmpeg` and `ffprobe` are on `PATH`, `ego-anno submit` automatically normalizes 5–120 fps (or VFR) videos to 15 fps CFR while leaving already-valid 15 fps CFR clips byte-identical (zero re-encoding); if `ffmpeg`/`ffprobe` are absent, submission falls back gracefully to uploading original bytes.
 
 ## Install and authenticate
 
-Install either directly from the hosted release package or from the public Git repository:
+Install the standalone Python package directly from the hosted release downloads:
 
-### Option 1: Direct wheel or source download (`https://anneal.dex-gem.com/client/v0.7.0/`)
+### Direct wheel or source download (`https://anneal.dex-gem.com/client/v0.8.0/`)
 
 ```bash
 # Core client (stdlib only, no numerical dependencies):
-python3 -m pip install "https://anneal.dex-gem.com/client/v0.7.0/ego_anno_client-0.7.0-py3-none-any.whl"
+python3 -m pip install "https://anneal.dex-gem.com/client/v0.8.0/ego_anno_client-0.8.0-py3-none-any.whl"
 
 # With optional offline visualization ([render]: numpy + opencv-python-headless):
-python3 -m pip install "ego-anno-client[render] @ https://anneal.dex-gem.com/client/v0.7.0/ego_anno_client-0.7.0-py3-none-any.whl"
+python3 -m pip install "ego-anno-client[render] @ https://anneal.dex-gem.com/client/v0.8.0/ego_anno_client-0.8.0-py3-none-any.whl"
 
 # Or install from the source tarball:
-python3 -m pip install "https://anneal.dex-gem.com/client/v0.7.0/ego_anno_client-0.7.0.tar.gz"
-```
-
-### Option 2: Clone from GitHub
-
-```bash
-git clone https://github.com/DexGEM-Lab/anneal-sdk.git && cd anneal-sdk && pip install -e ".[render]"
+python3 -m pip install "https://anneal.dex-gem.com/client/v0.8.0/ego_anno_client-0.8.0.tar.gz"
 ```
 
 Verify installation (both `ego-anno` and `anneal` invoke the same CLI):
 
 ```bash
+ego-anno --version
 ego-anno --help
 anneal --help
 ```
@@ -44,14 +45,19 @@ ego-anno --url https://your-test-service.example --ca ./test-ca.pem status "$JOB
 
 ## Submit stereo or mono
 
-Prepare **31–241 real frames per view at 15 fps** (total multipart body **≤ 64 MiB**). The SDK uploads exact bytes — it does not resample, truncate, pad videos, or invent a stereo pair.
+Submit **5–120 fps** (CFR or VFR) clips whose duration yields **31–241 frames at 15 fps** (~2.07–16.07 s, total multipart body **≤ 64 MiB**).
 
-- **Stereo (default)**: synchronized left/right videos plus real stereo calibration JSON.
+- **Automatic 15 fps CFR normalization (default)**:
+  - Inputs already on the exact **15 fps CFR** grid take the zero-reencode fast path and upload byte-identically.
+  - Non-15 fps (e.g., 24/29.97/30/60/120 fps, or 5–14 fps with a frame-duplication warning) and VFR clips are automatically transcoded to 15 fps CFR H.264 MP4 before upload using local `ffmpeg`/`ffprobe` (stereo left/right in parallel). Videos outside the 31–241 frame (~2.07–16.07 s) or 5–120 fps bounds are rejected immediately — the SDK never silently truncates videos.
+  - Pass `--no-normalize-fps` to opt out and upload original bytes as-is, or `--save-normalized-dir ./norm_dir` to keep the normalized MP4s instead of cleaning up the temporary directory (transcodes in a private temporary folder first and publishes atomically without overwriting existing or source files; fails closed if a destination already exists).
+  - If `ffmpeg`/`ffprobe` are not installed on `PATH`, the SDK emits a one-line stderr notice and uploads the original video bytes untouched.
+- **Stereo (default)**: synchronized left/right videos (matching resolution, display rotation, start time within 0.005 s, and source duration within 0.05 s — note that the 0.05 s source duration tolerance still requires identical final frame counts after 15 Hz rounding) plus real stereo calibration JSON.
 - **Mono**: single video in `--left`, optionally paired with `--intrinsics` (when omitted, the model uses a learned null camera token and produces 3D camera-frame hands and integrated head trajectory without 2D image-plane projection). Mono requires `DLC_MONO_ENABLED` on the target deployment (`422 input_mode_unavailable` if disabled).
 - **IMU is NOT supported** in current E2E production. There are no legacy `--video`, `--prompt`, `--camera`, or DAG submission options.
 
 ```bash
-# Stereo submission (default):
+# Stereo submission (default; auto-normalizes 5..120 fps to 15 fps CFR):
 ego-anno submit --left ./left.mp4 --right ./right.mp4 \
   --calibration ./calibration.json --wait
 
@@ -61,6 +67,13 @@ ego-anno submit --input-mode mono --left ./clip.mp4 --wait
 # Mono submission with camera intrinsics JSON:
 ego-anno submit --input-mode mono --left ./clip.mp4 \
   --intrinsics ./intrinsics.json --wait
+
+# Opt out of automatic 15 fps normalization (upload exact bytes as-is):
+ego-anno submit --input-mode mono --left ./clip_15fps.mp4 --no-normalize-fps
+
+# Keep auto-normalized 15 fps CFR MP4s locally:
+ego-anno submit --input-mode mono --left ./clip_60fps.mp4 \
+  --save-normalized-dir ./normalized_clips
 ```
 
 `--intrinsics` accepts either direct pinhole fields (`{"fx": 689.1, "fy": 689.1, "cx": 799.4, "cy": 600.6, "image_size": [1600, 1200]}`) or a 3×3 matrix (`{"K": [[fx,0,cx],[0,fy,cy],[0,0,1]], "image_size": [W, H]}` or `{"source_K": ..., "source_size_wh": [W, H]}`). The SDK normalizes it into `params.input_intrinsics` automatically so you do not need to hand-write `params.json`.
@@ -155,6 +168,7 @@ anneal render \
 
 Key native rendering behaviors:
 
+- **Original-FPS local rendering**: `--video` accepts either the 15 fps CFR clip (exact 1:1 frame mapping) or your original arbitrary-FPS video (e.g., 24/30/60 fps) with matching resolution and duration. For arbitrary-FPS videos, each decoded frame's timestamp maps to the nearest 15 Hz annotation frame while keeping `ar-wgo.json` captions synced in real seconds and writing the output MP4 at the source video's FPS.
 - **Auto-extracted intrinsics**: When `receipt.camera.camera_known` is `true`, `source_K` and `source_size_wh` are read automatically from `dm-native-result.json` (you can still pass `--camera ./camera.json` to override). When `camera_known` is `false` (mono without intrinsics) and `--camera` is omitted, 2D source overlay is skipped cleanly while full 3D world hands, camera trajectory, video, and AR captions still render.
 - **Native AR labels**: `--labels` accepts both raw `ar-wgo.json` arrays (`[{"start_sec": 0.0, "end_sec": 1.0, "subtask": "..."}, ...]`) and legacy `ego-anno-ar-labels/v1` sidecars.
 - **Real frame count authority**: Frame and action counts are always read from top-level `num_frames` and `len(action)` — never from `receipt.num_frames` (which stays `241` on padded stereo clips).
@@ -190,19 +204,13 @@ Each downloaded `dm-native-result.json` has `schema: "cosmos-handhead-window/v1"
 ]
 ```
 
-## Examples
-
-Ready-to-run, customizable Python examples live in `examples/`:
-
-- [`examples/submit_mono.py`](examples/submit_mono.py) — submit a mono clip (with optional `--intrinsics`), poll until done, download all artifacts (`download_all`), and render an offline preview MP4.
-- [`examples/submit_stereo.py`](examples/submit_stereo.py) — submit a synchronized stereo pair plus `calibration.json`, poll, download all artifacts, and render locally.
-- [`examples/custom_render.py`](examples/custom_render.py) — standalone offline visualization and 3D kinematics inspection script (`decode156` camera trajectory & 21-joint hand reconstruction, customizable resolution/layout/world-up/MANO directory).
-
 ## Development
 
 ```bash
-pip install -e ".[render]"
-pytest -q
+PYTHONPATH=packages/client/src python3 -m pytest packages/client/tests -q
+uv build --project packages/client --out-dir /tmp/ego-anno-client-dist
+python3 scripts/build-client-downloads.py --distributions /tmp/ego-anno-client-dist \
+  --output /tmp/ego-anno-client-downloads
 ```
 
 CLI exit codes: `0` success, `1` client/server/network error, `2` invalid usage, `130` interruption.

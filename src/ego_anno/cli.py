@@ -6,6 +6,7 @@ import json
 import os
 import sys
 
+from . import __version__
 from .client import EgoAnnoClient
 from .transport import SERVICE_URL, ClientError, check_response, connect, headers
 
@@ -30,12 +31,13 @@ def main(argv=None):
             return 0
         parser = argparse.ArgumentParser(
             prog="ego-anno", description="Submit stereo or mono E2E AR+DM annotations and retrieve results.")
+        parser.add_argument("-V", "--version", action="version", version="%(prog)s {}".format(__version__))
         parser.add_argument("--url", default=SERVICE_URL, help="HTTPS service origin (system CA verified)")
         parser.add_argument("--ca", help="explicit service CA file, e.g. for an IP/test endpoint; COS always uses system CAs")
         commands = parser.add_subparsers(dest="command", required=True)
         sub = commands.add_parser("submit", help="submit video for annotation")
         sub.add_argument("--input-mode", choices=("stereo", "mono"), default="stereo", help="input mode (default: stereo)")
-        sub.add_argument("--left", required=True, help="left or only video (31..241 real frames at 15 fps)")
+        sub.add_argument("--left", required=True, help="left or only video (5..120 fps, auto-normalized to 15 fps CFR / 31..241 frames)")
         sub.add_argument("--right", help="synchronized right video (required for stereo; ignored for mono)")
         sub.add_argument("--calibration", help="stereo calibration JSON (required for stereo; ignored for mono)")
         sub.add_argument("--pipeline", choices=("e2e",), default="e2e", help="E2E AR+DM only (default)")
@@ -44,6 +46,10 @@ def main(argv=None):
         sub.add_argument("--duration-seconds", type=float, help="optional locally measured quote metadata, not billing authority")
         sub.add_argument("--task-id", help="optional safe task label; unchanged across retries")
         sub.add_argument("--idempotency-key")
+        sub.add_argument("--no-normalize-fps", action="store_true",
+                         help="skip automatic 15 fps CFR normalization and upload original video bytes as-is")
+        sub.add_argument("--save-normalized-dir",
+                         help="keep auto-normalized 15 fps CFR MP4s in this directory instead of a temporary folder")
         sub.add_argument("--wait", action="store_true")
         status = commands.add_parser("status", help="show job status")
         status.add_argument("job_id")
@@ -100,6 +106,8 @@ def main(argv=None):
             parser.error("--intrinsics applies only to --input-mode mono")
         if args.command == "submit" and args.intrinsics is not None and args.params is not None:
             parser.error("provide either --intrinsics or --params, not both")
+        if args.command == "submit" and args.no_normalize_fps and args.save_normalized_dir is not None:
+            parser.error("--save-normalized-dir cannot be combined with --no-normalize-fps")
         if args.command == "wait" and args.interval <= 0:
             parser.error("--interval must be positive")
         if args.command == "render":
@@ -128,6 +136,8 @@ def main(argv=None):
                 input_mode=args.input_mode, left=args.left, **stereo,
                 params=args.params, duration_seconds=args.duration_seconds,
                 task_id=args.task_id, idempotency_key=args.idempotency_key, wait=args.wait,
+                normalize_fps=not args.no_normalize_fps,
+                save_normalized_dir=args.save_normalized_dir,
             )
             if args.intrinsics is not None:
                 submit_kwargs["intrinsics"] = args.intrinsics

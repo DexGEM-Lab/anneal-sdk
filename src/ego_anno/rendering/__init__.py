@@ -284,7 +284,8 @@ def render_result(result, inputs, output, width=None, height=None, mano_dir=None
         _surface_notice(mano_dir)
         _encode_renderer_output(result_path, video_path,
                                 camera_path if camera is not None else None,
-                                destination, output_size[0], output_size[1], extra + layout_flag)
+                                destination, output_size[0], output_size[1],
+                                extra + layout_flag + ["--strict-video-fps"])
         return destination
     except ClientError:
         raise

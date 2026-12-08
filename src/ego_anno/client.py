@@ -1,4 +1,5 @@
 """Account-credit E2E annotation: Web admission, direct COS bytes, Web results."""
+import contextlib
 import hashlib
 import http.client
 import json
@@ -10,6 +11,7 @@ import time
 from urllib.parse import quote, urlsplit
 import uuid
 
+from .media import normalize_for_submit
 from .transport import (
     CHUNK_SIZE, SERVICE_URL, ClientError, Multipart, RetryableError,
     check_response, connect, cos_connect, cos_put, headers, lease_response,
@@ -49,16 +51,19 @@ class EgoAnnoClient:
         return connect(self.service_url, self.ca_file)
 
     def submit_mono(self, video, idempotency_key=None, wait=False, camera=None, *,
-                    params=None, intrinsics=None, duration_seconds=None, task_id=None):
+                    params=None, intrinsics=None, duration_seconds=None, task_id=None,
+                    normalize_fps=True, save_normalized_dir=None):
         """Submit a single view; optional intrinsics or params supplies input_intrinsics."""
         return self.submit_e2e(input_mode="mono", left=video, camera=camera, params=params,
                                intrinsics=intrinsics, idempotency_key=idempotency_key, wait=wait,
-                               duration_seconds=duration_seconds, task_id=task_id)
+                               duration_seconds=duration_seconds, task_id=task_id,
+                               normalize_fps=normalize_fps, save_normalized_dir=save_normalized_dir)
 
     def submit_e2e(self, video=None, prompt=None, camera=None, idempotency_key=None,
                    wait=False, save_inputs=None, imu=None, *, left=None, right=None,
                    calibration=None, params=None, intrinsics=None, duration_seconds=None,
-                   task_id=None, input_mode="stereo"):
+                   task_id=None, input_mode="stereo", normalize_fps=True,
+                   save_normalized_dir=None):
         """Submit one combined AR+DM E2E job; return its Web annotation UUID.
 
         ``params`` is an optional JSON file path or mapping; file bytes are
@@ -66,9 +71,12 @@ class EgoAnnoClient:
         of hand-writing ``params`` (accepting ``{fx,fy,cx,cy,image_size}`` or
         ``{K/source_K, image_size/source_size_wh}``). Native numerical settings
         cannot be overridden. Optional ``duration_seconds`` is quote metadata,
-        never billing authority. Reuse ``idempotency_key`` and identical
-        inputs/options after an interruption, including a finalize timeout;
-        never invent a new key.
+        never billing authority. When ``normalize_fps`` is True (default), inputs
+        already on the exact 15 fps CFR grid upload byte-identically without
+        re-encoding, while 5..120 fps / VFR inputs are normalized to 15 fps CFR
+        via system ffmpeg/ffprobe (falling back gracefully when absent). Reuse
+        ``idempotency_key`` and identical inputs/options after an interruption,
+        including a finalize timeout; never invent a new key.
         """
         if input_mode not in ("stereo", "mono"):
             raise ClientError("input_mode must be stereo or mono")
@@ -76,6 +84,8 @@ class EgoAnnoClient:
             raise ClientError("legacy video/prompt/camera/IMU/save_inputs options are not supported; use left and params")
         if left is None or (input_mode == "stereo" and (right is None or calibration is None)):
             raise ClientError("mono requires left; stereo requires left, right and calibration")
+        if not normalize_fps and save_normalized_dir is not None:
+            raise ClientError("save_normalized_dir cannot be combined with normalize_fps=False")
         if intrinsics is not None:
             if input_mode != "mono":
                 raise ClientError("intrinsics applies only to input_mode='mono'; stereo uses calibration")
@@ -97,17 +107,32 @@ class EgoAnnoClient:
                 raise ClientError("duration_seconds must be finite positive quote metadata")
             metadata["duration_seconds"] = duration_seconds
         params_json = load_params(params, input_mode)
-        files = [("left", left, "application/octet-stream")]
-        if input_mode == "mono":
-            metadata["input_mode"] = "mono"
-        else:
-            files.extend([("right", right, "application/octet-stream"),
-                          ("calibration", calibration, "application/json")])
-        body = Multipart([("params", params_json)], files, boundary=metadata["boundary"])
-        # Only non-secret replay identity is printed/persisted by the SDK.
-        self.last_submission = {"upload_id": idem, "sha256": body.sha256}
-        print("Idempotency-Key: " + idem, flush=True)
-        try:
+        with contextlib.ExitStack() as stack:
+            if normalize_fps:
+                normalized = stack.enter_context(
+                    normalize_for_submit(
+                        left,
+                        right if input_mode == "stereo" else None,
+                        input_mode=input_mode,
+                        save_dir=save_normalized_dir,
+                    )
+                )
+                left_upload = normalized.left
+                right_upload = normalized.right
+            else:
+                left_upload = left
+                right_upload = right
+            files = [("left", left_upload, "application/octet-stream")]
+            if input_mode == "mono":
+                metadata["input_mode"] = "mono"
+            else:
+                files.extend([("right", right_upload, "application/octet-stream"),
+                              ("calibration", calibration, "application/json")])
+            body = Multipart([("params", params_json)], files, boundary=metadata["boundary"])
+            stack.callback(body.close)
+            # Only non-secret replay identity is printed/persisted by the SDK.
+            self.last_submission = {"upload_id": idem, "sha256": body.sha256}
+            print("Idempotency-Key: " + idem, flush=True)
             def lease():
                 conn = self._connect()
                 try:
@@ -135,8 +160,6 @@ class EgoAnnoClient:
             # Retrying this step reuses the SAME upload and SHA, never a second
             # submit operation, fallback endpoint, task, or credit reservation.
             result = self.finalize_upload(idem, body.sha256)
-        finally:
-            body.close()
         job_id = result.get("annotation_job_id")
         if not isinstance(job_id, str):
             raise ClientError("upload finalized but job identity is pending; retry finalize_upload with the same upload_id and sha256, not a new submission")
@@ -155,13 +178,15 @@ class EgoAnnoClient:
         return job_id
 
     def submit_stereo(self, left, right, calibration, method=None, idempotency_key=None,
-                      wait=False, *, params=None, duration_seconds=None, task_id=None):
+                      wait=False, *, params=None, duration_seconds=None, task_id=None,
+                      normalize_fps=True, save_normalized_dir=None):
         """Compatibility convenience name; always uses the same E2E AR+DM path."""
         if method is not None:
             raise ClientError("method overrides are not supported; the E2E scientific profile is server-owned")
         return self.submit_e2e(left=left, right=right, calibration=calibration,
                                idempotency_key=idempotency_key, wait=wait, params=params,
-                               duration_seconds=duration_seconds, task_id=task_id)
+                               duration_seconds=duration_seconds, task_id=task_id,
+                               normalize_fps=normalize_fps, save_normalized_dir=save_normalized_dir)
 
     def _control_path(self, value):
         if not isinstance(value, str) or any(ord(c) < 33 or ord(c) > 126 for c in value):

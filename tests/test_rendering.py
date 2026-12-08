@@ -486,25 +486,35 @@ class CosmosHeadDocumentTests(unittest.TestCase):
 
     def test_malformed_v2_results_are_rejected(self):
         cases = []
-        bad = physical_result_v2(); bad["schema"] = "cosmos-e2e-result/v1"
+        bad = physical_result_v2()
+        bad["schema"] = "cosmos-e2e-result/v1"
         cases.append((bad, "expected cosmos-e2e-result/v2"))
-        bad = physical_result_v2(); bad["action"] = [row[:147] for row in bad["action"]]
+        bad = physical_result_v2()
+        bad["action"] = [row[:147] for row in bad["action"]]
         cases.append((bad, r"physical \[N-1,156\]"))
-        bad = physical_result_v2(); bad["num_actions"] = 5
+        bad = physical_result_v2()
+        bad["num_actions"] = 5
         cases.append((bad, "num_actions/action_dim"))
-        bad = physical_result_v2(); bad["action_dim"] = 147
+        bad = physical_result_v2()
+        bad["action_dim"] = 147
         cases.append((bad, "num_actions/action_dim"))
-        bad = physical_result_v2(); bad["joints_layout"]["side_order"] = ["left", "right"]
+        bad = physical_result_v2()
+        bad["joints_layout"]["side_order"] = ["left", "right"]
         cases.append((bad, "side_order"))
-        bad = physical_result_v2(); bad["joints_camera"][0][0][0][0] = float("nan")
+        bad = physical_result_v2()
+        bad["joints_camera"][0][0][0][0] = float("nan")
         cases.append((bad, "joints_camera"))
-        bad = physical_result_v2(); bad["c2w"][0][0][3] = 0.5
+        bad = physical_result_v2()
+        bad["c2w"][0][0][3] = 0.5
         cases.append((bad, "identity"))
-        bad = physical_result_v2(); bad["c2w"][1][3] = [0, 0, 0, 2]
+        bad = physical_result_v2()
+        bad["c2w"][1][3] = [0, 0, 0, 2]
         cases.append((bad, "homogeneous"))
-        bad = physical_result_v2(); bad["c2w"][1][0][0] = 2.0
+        bad = physical_result_v2()
+        bad["c2w"][1][0][0] = 2.0
         cases.append((bad, "proper"))
-        bad = physical_result_v2(); bad["fps"] = 30
+        bad = physical_result_v2()
+        bad["fps"] = 30
         cases.append((bad, "destination timestamps"))
         for result, message in cases:
             with self.subTest(message=message), self.assertRaisesRegex(ValueError, message):
@@ -1884,8 +1894,10 @@ class HandAssetDependencyTests(unittest.TestCase):
         value = FakeCsc()
         value.__dict__.update({"data": [1.0, 3.0, 2.0], "indices": [0, 1, 0],
                                "indptr": [0, 1, 2, 3], "_shape": (2, 3)})
-        import sys, types
-        module = types.ModuleType("scipy.sparse._csc"); module.csc_matrix = FakeCsc
+        import sys
+        import types
+        module = types.ModuleType("scipy.sparse._csc")
+        module.csc_matrix = FakeCsc
         saved = {k: sys.modules.get(k) for k in ("scipy", "scipy.sparse", "scipy.sparse._csc")}
         # Pickle imports the parent packages too; synthesize the whole hierarchy
         # so generating the fixture does not itself require an installed scipy.

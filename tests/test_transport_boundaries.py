@@ -1,7 +1,8 @@
 """Fail-closed and recovery boundaries independent of live infrastructure."""
+from test_ego_anno import network  # noqa: F401 — pytest fixture registration
+
 import hashlib
 import io
-import json
 from unittest import mock
 
 import pytest
@@ -9,7 +10,7 @@ import pytest
 from ego_anno import ClientError, EgoAnnoClient
 from ego_anno import client, transport
 from test_ego_anno import (Connection, Response, JOB, IDEM, WEB_KEY, COS_HOST,
-                          DOWNLOAD_URL, network)
+                          DOWNLOAD_URL)
 
 
 def test_control_json_is_bounded_and_malformed_shapes_fail():
@@ -51,7 +52,7 @@ def test_retry_limit_stays_bounded_and_error_text_is_not_reflected(monkeypatch, 
     assert WEB_KEY not in output.out + output.err and DOWNLOAD_URL not in output.out + output.err
 
 
-def test_web_result_307_retries_truncation_with_fresh_owner_grant_atomically(network, tmp_path):
+def test_web_result_307_retries_truncation_with_fresh_owner_grant_atomically(network, tmp_path):  # noqa: F811 — imported pytest fixture
     queues, opened = network
     data = b"verified combined receipt"
     sha = hashlib.sha256(data).hexdigest()
@@ -84,7 +85,7 @@ def test_native_index_rejects_unsafe_files_and_url_cursors():
                 api.results(IDEM)
 
 
-def test_public_native_artifact_requires_307_not_body_proxy(network, tmp_path):
+def test_public_native_artifact_requires_307_not_body_proxy(network, tmp_path):  # noqa: F811 — imported pytest fixture
     queues, opened = network
     queues["anneal.dex-gem.com"] = [Response(200, b"unexpected proxy bytes")]
     output = tmp_path / "old.json"

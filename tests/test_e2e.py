@@ -4,7 +4,6 @@ import json
 import os
 import shutil
 import subprocess
-import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -163,8 +162,11 @@ class FfmpegCompatibilityTests(unittest.TestCase):
             self.assertEqual([int(x) for x in re.findall(r"not\(n-(\d+)\)", expression)], list(range(count)))
             depth = maximum = 0
             for char in expression:
-                if char == "(": depth += 1; maximum = max(maximum, depth)
-                elif char == ")": depth -= 1
+                if char == "(":
+                    depth += 1
+                    maximum = max(maximum, depth)
+                elif char == ")":
+                    depth -= 1
             self.assertEqual(depth, 0)
             self.assertLessEqual(maximum, 15)
 

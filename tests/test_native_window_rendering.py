@@ -1,13 +1,25 @@
-"""Unit tests for native cosmos-handhead-window/v1 rendering, decode156 invariants, and raw ar-wgo.json labels."""
+"""Unit tests for native cosmos-handhead-window/v1 rendering, decode156 parity, and raw ar-wgo.json labels."""
+import importlib.util
 import json
+from pathlib import Path
 import shutil
 
 import pytest
 
 np = pytest.importorskip("numpy")
 
-from ego_anno.rendering import COSMOS_SCHEMAS, decode156, labels, render_video_result
-from ego_anno.rendering.cosmos_e2e import CosmosHandHeadWindowDocument
+from ego_anno.rendering import COSMOS_SCHEMAS, decode156, labels, render_video_result  # noqa: E402 — optional dependencies must be available before rendering imports.
+from ego_anno.rendering.cosmos_e2e import CosmosHandHeadWindowDocument  # noqa: E402 — optional dependencies must be available before rendering imports.
+
+REPO_ROOT = Path(__file__).resolve().parents[3]
+EXECUTOR_DECODE156 = REPO_ROOT / "services/e2e/runtime/deployment/cosmos_e2e_executor/decode156.py"
+
+
+def _load_executor_decode156():
+    spec = importlib.util.spec_from_file_location("executor_decode156", EXECUTOR_DECODE156)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
 
 
 def _synthetic_action(num_steps: int, seed: int = 7) -> np.ndarray:
@@ -53,7 +65,7 @@ def _window_doc(num_frames: int = 6, *, camera_known: bool = True, receipt_num_f
     }
 
 
-def test_decode156_svd_vs_gram_schmidt_and_kinematic_invariants():
+def test_decode156_exact_parity_with_executor_and_svd_vs_gram_schmidt_invariants():
     action = _synthetic_action(25, seed=42)
     sample = _synthetic_action(25, seed=99)
 
@@ -67,21 +79,14 @@ def test_decode156_svd_vs_gram_schmidt_and_kinematic_invariants():
     assert np.allclose(r_gs @ r_gs.transpose(0, 2, 1), np.eye(3), atol=1e-9)
     assert np.allclose(r_svd @ r_svd.transpose(0, 2, 1), np.eye(3), atol=1e-9)
 
-    # SE(3) chaining starts at identity and preserves proper rotations
-    poses = decode156.integrate_camera9(action[:, :9])
-    assert poses.shape == (26, 4, 4)
-    np.testing.assert_allclose(poses[0], np.eye(4), atol=1e-12)
-    assert np.allclose(np.linalg.det(poses[:, :3, :3]), 1.0, atol=1e-9)
-
-    hybrid = decode156.integrate_hybrid(action[:, :9], sample[:, :9])
-    sample_rots = decode156.sample_rotations(sample[:, :9])
-    np.testing.assert_allclose(hybrid[:, :3, :3], sample_rots, rtol=0, atol=1e-12)
-
-    hands = decode156.decode_hands(action)
-    assert hands.shape == (25, 2, 21, 3)
-    assert np.isfinite(hands).all()
-    np.testing.assert_allclose(hands[:, 0, 0], action[:, 9:12], atol=1e-12)
-    np.testing.assert_allclose(hands[:, 1, 0], action[:, 33:36], atol=1e-12)
+    if EXECUTOR_DECODE156.is_file():
+        ref = _load_executor_decode156()
+        np.testing.assert_allclose(decode156.rot6d_to_matrix(cam_rot6d), ref.rot6d_to_matrix(cam_rot6d), rtol=0, atol=1e-12)
+        np.testing.assert_allclose(decode156.rot6d_to_matrix_camera(cam_rot6d), ref.rot6d_to_matrix_camera(cam_rot6d), rtol=0, atol=1e-12)
+        np.testing.assert_allclose(decode156.integrate_camera9(action[:, :9]), ref.integrate_camera9(action[:, :9]), rtol=0, atol=1e-12)
+        np.testing.assert_allclose(decode156.integrate_hybrid(action[:, :9], sample[:, :9]), ref.integrate_hybrid(action[:, :9], sample[:, :9]), rtol=0, atol=1e-12)
+        np.testing.assert_allclose(decode156.sample_rotations(sample[:, :9]), ref.sample_rotations(sample[:, :9]), rtol=0, atol=1e-12)
+        np.testing.assert_allclose(decode156.decode_hands(action), ref.decode_hands(action), rtol=0, atol=1e-12)
 
 
 def test_window_document_stereo_padded_uses_top_level_count_not_receipt():

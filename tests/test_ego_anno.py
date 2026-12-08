@@ -3,7 +3,6 @@ import base64
 import hashlib
 import io
 import json
-import os
 from pathlib import Path
 import ssl
 import subprocess
@@ -19,7 +18,7 @@ from ego_anno import cli, client, transport
 JOB = "876c2588-abf5-4cb5-bca7-3da815d0c3b2"
 IDEM = "11111111-2222-4333-8444-555555555555"
 WEB_KEY = "synthetic-web-key-not-for-COS"
-COS_HOST = "example-123.cos.ap-example.myqcloud.com"
+COS_HOST = "example-123.cos.ap-beijing.myqcloud.com"
 SIGNED_URL = "https://" + COS_HOST + "/input?q-signature=synthetic&q-header-list=host%3Bcontent-type%3Bcontent-length%3Bcontent-md5"
 DOWNLOAD_URL = "https://" + COS_HOST + "/native?q-signature=synthetic&q-header-list=host"
 
@@ -129,6 +128,7 @@ def network(monkeypatch):
 
 
 def submit(api, videos, **kwargs):
+    kwargs.setdefault("normalize_fps", False)
     return api.submit_e2e(left=videos[0], right=videos[1], calibration=videos[2],
                           idempotency_key=IDEM, **kwargs)
 
@@ -196,7 +196,7 @@ def test_submit_mono_direct_bytes(videos, network, custom, tmp_path):
     expected.close()
     queues[COS_HOST] = [Response(200)]
     api = ego_anno.EgoAnnoClient(WEB_KEY)
-    assert api.submit_mono(videos[0], params=params, idempotency_key=IDEM) == JOB
+    assert api.submit_mono(videos[0], params=params, idempotency_key=IDEM, normalize_fps=False) == JOB
     control, cos, final = [c for _, c, _ in opened]
     assert json.loads(fields(control)["x-upload-params"]) == {"input_mode": "mono", "boundary": boundary}
     assert not wire(control) and hashlib.sha256(wire(cos)).hexdigest() == json.loads(wire(final))["sha256"]
@@ -206,7 +206,7 @@ def test_mono_unavailable_does_not_retry_or_fall_back(videos, network):
     queues, opened = network
     queues["anneal.dex-gem.com"] = [Response(422, b'{"error":"input_mode_unavailable"}')]
     with pytest.raises(ego_anno.ClientError, match="HTTP 422: input_mode_unavailable"):
-        ego_anno.EgoAnnoClient(WEB_KEY).submit_mono(videos[0])
+        ego_anno.EgoAnnoClient(WEB_KEY).submit_mono(videos[0], normalize_fps=False)
     assert len(opened) == 1 and not wire(opened[0][1])
 
 
@@ -471,7 +471,7 @@ def test_invalid_service_origin_rejected(url):
 
 def test_env_key_and_no_private_kit_or_old_ip_pin_defaults(monkeypatch):
     monkeypatch.setenv("EGO_ANNO_API_KEY", WEB_KEY)
-    monkeypatch.setenv("EGO_ANNO_API_HOST", "198.51.100.10")
+    monkeypatch.setenv("EGO_ANNO_API_HOST", "42.194.202.230")
     monkeypatch.setenv("EGO_ANNO_PIN_SHA256", "0" * 64)
     assert ego_anno.EgoAnnoClient().service_url == "https://anneal.dex-gem.com"
     for value in ("bad\r\nkey", "a b"):
@@ -632,4 +632,4 @@ def test_stdlib_only_isolated_import_and_module_entrypoint():
     assert metadata["project"]["scripts"]["ego-anno"] == "ego_anno.cli:main"
     assert metadata["project"]["scripts"]["anneal"] == "ego_anno.cli:main"
     assert metadata["project"]["dependencies"] == []
-    assert metadata["project"]["version"] == ego_anno.__version__ == "0.7.0"
+    assert metadata["project"]["version"] == ego_anno.__version__ == "0.8.0"

@@ -18,10 +18,14 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import os
 import pickle
 from pathlib import Path
 import shutil
+import subprocess
 import tempfile
+import threading
+import time
 from urllib.parse import urlparse
 from urllib.request import Request, urlopen
 
@@ -1411,22 +1415,425 @@ def _output_fps(document: dict, requested: float | None, legacy_fps: float | Non
     return fps
 
 
-def _validate_source_video(document: dict, capture) -> None:
-    """Cosmos indices refer to the exact processed input, including I0."""
-    if not _is_cosmos(document):
-        return
+_TIMELINE_PROBE_LIMIT = 4 * 1024 * 1024
+_TIMELINE_PROBE_TIMEOUT_SEC = 30.0
+_CFR_GRID_TOL_SEC = 0.002
+_CFR_DELTA_SPREAD_TOL_SEC = 0.002
+
+
+def _run_bounded_ffprobe(command: list[str], limit: int = _TIMELINE_PROBE_LIMIT,
+                         timeout: float = _TIMELINE_PROBE_TIMEOUT_SEC) -> dict | None:
+    """Run ffprobe with strict stdout/stderr byte caps and wall-clock timeout."""
+    try:
+        proc = subprocess.Popen(
+            command,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+        )
+    except OSError:
+        return None
+    buf = bytearray()
+    overflow = False
+
+    def _drain() -> None:
+        nonlocal overflow
+        assert proc.stdout is not None
+        try:
+            while True:
+                chunk = proc.stdout.read(8192)
+                if not chunk:
+                    break
+                if len(buf) + len(chunk) > limit:
+                    overflow = True
+                    try:
+                        proc.kill()
+                    except OSError:
+                        pass
+                    break
+                buf.extend(chunk)
+        except (OSError, ValueError):
+            pass
+
+    reader = threading.Thread(target=_drain, daemon=True)
+    reader.start()
+    timed_out = False
+    returncode = None
+    try:
+        try:
+            returncode = proc.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            timed_out = True
+            try:
+                proc.kill()
+            except OSError:
+                pass
+            try:
+                proc.wait(timeout=5.0)
+            except subprocess.TimeoutExpired:
+                pass
+    except BaseException:
+        try:
+            proc.kill()
+        except OSError:
+            pass
+        try:
+            proc.wait(timeout=5.0)
+        except subprocess.TimeoutExpired:
+            pass
+        raise
+    finally:
+        reader.join(timeout=2.0)
+        if proc.stdout is not None:
+            try:
+                proc.stdout.close()
+            except OSError:
+                pass
+    if timed_out or overflow or returncode != 0:
+        return None
+    try:
+        parsed = json.loads(bytes(buf).decode("utf-8"))
+    except (UnicodeError, ValueError):
+        return None
+    return parsed if isinstance(parsed, dict) else None
+
+
+def _probe_video_timeline(video_path: Path, capture) -> dict[str, object]:
+    """Inspect real container/frame timestamps to detect VFR and truncated streams."""
+    cv_count = int(capture.get(cv2.CAP_PROP_FRAME_COUNT))
+    ffprobe = shutil.which("ffprobe")
+    if ffprobe is not None and video_path.is_file():
+        data = _run_bounded_ffprobe([
+            ffprobe,
+            "-v", "error",
+            "-protocol_whitelist", "file,pipe",
+            "-select_streams", "v:0",
+            "-show_entries", "stream=avg_frame_rate,r_frame_rate,duration,nb_frames:packet=pts_time,duration_time",
+            "-of", "json",
+            str(video_path.resolve()),
+        ])
+        if data is not None:
+            streams = data.get("streams")
+            packets = data.get("packets")
+            stream = streams[0] if isinstance(streams, list) and streams and isinstance(streams[0], dict) else {}
+            header_nb: int | None = None
+            raw_nb = stream.get("nb_frames")
+            if isinstance(raw_nb, int) and raw_nb > 0:
+                header_nb = raw_nb
+            elif isinstance(raw_nb, str) and raw_nb.strip().isdigit() and int(raw_nb.strip()) > 0:
+                header_nb = int(raw_nb.strip())
+            stream_duration: float | None = None
+            raw_dur = stream.get("duration")
+            try:
+                if raw_dur is not None and raw_dur != "N/A":
+                    val = float(raw_dur)
+                    if math.isfinite(val) and val > 0:
+                        stream_duration = val
+            except (TypeError, ValueError):
+                pass
+            if isinstance(packets, list) and packets:
+                pts_pairs: list[tuple[float, float | None]] = []
+                for pkt in packets:
+                    if not isinstance(pkt, dict):
+                        continue
+                    raw_pts = pkt.get("pts_time")
+                    if raw_pts is None or raw_pts == "N/A":
+                        continue
+                    try:
+                        pt = float(raw_pts)
+                    except (TypeError, ValueError):
+                        continue
+                    if not math.isfinite(pt):
+                        continue
+                    pkt_dur: float | None = None
+                    raw_pdur = pkt.get("duration_time")
+                    if raw_pdur is not None and raw_pdur != "N/A":
+                        try:
+                            pd = float(raw_pdur)
+                            if math.isfinite(pd) and pd > 0:
+                                pkt_dur = pd
+                        except (TypeError, ValueError):
+                            pass
+                    pts_pairs.append((pt, pkt_dur))
+                if pts_pairs and len(pts_pairs) == len(packets):
+                    pts_pairs.sort(key=lambda item: item[0])
+                    origin = pts_pairs[0][0]
+                    pts_times = [pt - origin for pt, _ in pts_pairs]
+                    last_dur = pts_pairs[-1][1]
+                    deltas = [b - a for a, b in zip(pts_times, pts_times[1:])]
+                    is_cfr: bool | None = None
+                    if deltas:
+                        is_cfr = all(d > 1e-6 for d in deltas) and (max(deltas) - min(deltas) <= _CFR_DELTA_SPREAD_TOL_SEC)
+                    duration_sec = stream_duration
+                    if duration_sec is None:
+                        if last_dur is not None:
+                            duration_sec = pts_times[-1] + last_dur
+                        elif deltas:
+                            pos_deltas = [d for d in deltas if d > 0]
+                            if pos_deltas:
+                                duration_sec = pts_times[-1] + float(np.median(pos_deltas))
+                    expected_frames = max(cv_count, header_nb or 0, len(pts_times))
+                    truncated = (
+                        (header_nb is not None and len(pts_times) < header_nb)
+                        or (cv_count > 0 and len(pts_times) < cv_count)
+                    )
+                    return {
+                        "pts_times": pts_times,
+                        "duration_sec": duration_sec,
+                        "expected_frames": expected_frames,
+                        "actual_frames": len(pts_times),
+                        "truncated": truncated,
+                        "is_cfr": is_cfr,
+                    }
+                expected_frames = max(cv_count, header_nb or 0, len(packets))
+                truncated = (
+                    (header_nb is not None and len(packets) < header_nb)
+                    or (cv_count > 0 and len(packets) < cv_count)
+                )
+                if truncated:
+                    return {
+                        "pts_times": None,
+                        "duration_sec": stream_duration,
+                        "expected_frames": expected_frames,
+                        "actual_frames": len(packets),
+                        "truncated": True,
+                        "is_cfr": None,
+                    }
+
+    # Fallback without ffprobe: scan timestamps via a separate VideoCapture pass.
+    if video_path.is_file():
+        scan = cv2.VideoCapture(str(video_path))
+        try:
+            if scan.isOpened():
+                raw_times: list[float] = []
+                grabbed = 0
+                while grabbed < 20000 and scan.grab():
+                    grabbed += 1
+                    raw_times.append(float(scan.get(cv2.CAP_PROP_POS_MSEC)) / 1000.0)
+                truncated = cv_count > 0 and grabbed < cv_count
+                expected_frames = max(cv_count, grabbed)
+                if len(raw_times) >= 2 and all(math.isfinite(t) for t in raw_times):
+                    deltas = [b - a for a, b in zip(raw_times, raw_times[1:])]
+                    if all(d > 1e-6 for d in deltas):
+                        origin = raw_times[0]
+                        pts_times = [t - origin for t in raw_times]
+                        is_cfr = (max(deltas) - min(deltas)) <= _CFR_DELTA_SPREAD_TOL_SEC
+                        duration_sec = pts_times[-1] + float(np.median(deltas))
+                        return {
+                            "pts_times": pts_times,
+                            "duration_sec": duration_sec,
+                            "expected_frames": expected_frames,
+                            "actual_frames": grabbed,
+                            "truncated": truncated,
+                            "is_cfr": is_cfr,
+                        }
+                return {
+                    "pts_times": None,
+                    "duration_sec": None,
+                    "expected_frames": expected_frames,
+                    "actual_frames": grabbed,
+                    "truncated": truncated,
+                    "is_cfr": None,
+                }
+        finally:
+            scan.release()
+    return {
+        "pts_times": None,
+        "duration_sec": None,
+        "expected_frames": max(0, cv_count),
+        "actual_frames": max(0, cv_count),
+        "truncated": False,
+        "is_cfr": None,
+    }
+
+
+class _MonotonicFrameClock:
+    """Strictly monotonic frame timestamp tracker (seconds from first frame).
+
+    Prefers probed container PTS when available; otherwise reads
+    ``CAP_PROP_POS_MSEC`` and falls back to nominal stepping without ever
+    allowing timestamps to move backward relative to a prior frame.
+    """
+
+    def __init__(self, nominal_fps: float, probed_pts: list[float] | None = None):
+        self.nominal_step = 1.0 / max(float(nominal_fps), 1e-6)
+        self.probed_pts = probed_pts
+        self.pts_first: float | None = None
+        self.last_t: float | None = None
+        self.pts_usable = True
+
+    def tick(self, capture, frame_index: int) -> float:
+        if self.probed_pts is not None and 0 <= frame_index < len(self.probed_pts):
+            candidate = float(self.probed_pts[frame_index])
+            if np.isfinite(candidate):
+                if self.last_t is None:
+                    self.last_t = max(0.0, candidate)
+                    return self.last_t
+                if candidate > self.last_t + 1e-9:
+                    self.last_t = candidate
+                    return self.last_t
+        raw_pts = float(capture.get(cv2.CAP_PROP_POS_MSEC)) / 1000.0
+        if self.last_t is None:
+            if np.isfinite(raw_pts) and raw_pts >= -1e-6:
+                self.pts_first = raw_pts
+            else:
+                self.pts_usable = False
+            self.last_t = 0.0
+            return 0.0
+        if self.pts_usable and self.pts_first is not None and np.isfinite(raw_pts):
+            rel = raw_pts - self.pts_first
+            if rel > self.last_t + 1e-6:
+                self.last_t = rel
+                return rel
+            self.pts_usable = False
+        nominal = frame_index * self.nominal_step
+        next_t = max(self.last_t + self.nominal_step, nominal)
+        self.last_t = next_t
+        return next_t
+
+
+def _validate_source_video(document: dict, capture, *, strict_video_fps: bool = False,
+                           video_path: Path | None = None) -> dict[str, object]:
+    """Validate source video against Cosmos metadata; allow timestamp alignment for arbitrary-FPS/VFR video."""
     metadata = document["Metadata"]
+    anno_count = int(metadata["帧数"])
+    if not _is_cosmos(document):
+        return {
+            "timestamp_aligned": False,
+            "is_vfr": False,
+            "video_fps": None,
+            "video_count": anno_count,
+            "expected_source_frames": anno_count,
+            "probed_pts": None,
+        }
     count = int(capture.get(cv2.CAP_PROP_FRAME_COUNT))
     fps = float(capture.get(cv2.CAP_PROP_FPS))
-    if count != int(metadata["帧数"]):
-        raise SystemExit(f"Cosmos processed video frame count {count} != {metadata['帧数']} (including I0)")
     expected_fps = float(metadata["fps"])
-    if not np.isfinite(fps) or not math.isclose(fps, expected_fps, rel_tol=0.0, abs_tol=0.01):
-        raise SystemExit(f"Cosmos requires the processed {expected_fps:g}fps video, got {fps:g}fps")
     expected_size = metadata.get("source_size_wh")
     actual_size = [int(capture.get(cv2.CAP_PROP_FRAME_WIDTH)), int(capture.get(cv2.CAP_PROP_FRAME_HEIGHT))]
     if expected_size is not None and actual_size != list(expected_size):
-        raise SystemExit(f"Cosmos processed video dimensions {actual_size} != calibration/input size {expected_size}; no implicit resizing")
+        raise SystemExit(
+            f"Cosmos processed video dimensions {actual_size} != calibration/input size {expected_size}; no implicit resizing"
+        )
+
+    timeline = _probe_video_timeline(video_path, capture) if video_path is not None else None
+    if timeline is not None and timeline["truncated"]:
+        raise RuntimeError(
+            f"truncated or corrupt source video: container expects {timeline['expected_frames']} frames "
+            f"but stream ended after {timeline['actual_frames']} frames"
+        )
+
+    pts_times = timeline["pts_times"] if timeline is not None else None
+    is_cfr = timeline["is_cfr"] if timeline is not None else None
+    probed_duration = timeline["duration_sec"] if timeline is not None else None
+    expected_source_frames = (
+        int(timeline["expected_frames"])
+        if (timeline is not None and int(timeline["expected_frames"]) > 0)
+        else count
+    )
+
+    same_fps = np.isfinite(fps) and math.isclose(fps, expected_fps, rel_tol=0.0, abs_tol=0.01)
+    has_verified_timeline = pts_times is not None and len(pts_times) >= 2 and is_cfr is not None
+    if has_verified_timeline:
+        deltas = [b - a for a, b in zip(pts_times, pts_times[1:])]
+        expected_step = 1.0 / expected_fps
+        step_consistent = all(
+            d > 1e-6 and abs(d - expected_step) <= _CFR_DELTA_SPREAD_TOL_SEC
+            for d in deltas
+        )
+        on_expected_cfr_grid = (
+            is_cfr is True
+            and step_consistent
+            and len(pts_times) == anno_count
+            and all(abs(t - idx / expected_fps) <= _CFR_GRID_TOL_SEC for idx, t in enumerate(pts_times))
+        )
+    elif strict_video_fps:
+        raise ValueError(
+            f"Cosmos requires a verified constant-frame-rate {expected_fps:g}fps per-frame PTS timeline "
+            "under --strict-video-fps; could not verify frame timestamps"
+        )
+    else:
+        on_expected_cfr_grid = same_fps and count == anno_count
+
+    if on_expected_cfr_grid and count == anno_count:
+        return {
+            "timestamp_aligned": False,
+            "is_vfr": False,
+            "video_fps": expected_fps,
+            "video_count": anno_count,
+            "expected_source_frames": anno_count,
+            "probed_pts": pts_times,
+        }
+
+    is_vfr = is_cfr is False
+    if strict_video_fps:
+        if is_vfr:
+            raise ValueError(
+                f"Cosmos requires constant-frame-rate {expected_fps:g}fps video; "
+                "detected variable-frame-rate (VFR) timestamps"
+            )
+        if same_fps and count != anno_count:
+            raise ValueError(f"Cosmos processed video frame count {count} != {anno_count} (including I0)")
+        raise ValueError(
+            f"Cosmos requires the processed {expected_fps:g}fps CFR video, got {fps:g}fps "
+            f"(frame timestamps do not match {expected_fps:g}fps CFR grid)"
+        )
+
+    if same_fps and not is_vfr and count != anno_count:
+        raise SystemExit(f"Cosmos processed video frame count {count} != {anno_count} (including I0)")
+
+    if probed_duration is not None and np.isfinite(probed_duration) and float(probed_duration) > 0:
+        video_duration = float(probed_duration)
+        effective_fps = (expected_source_frames / video_duration) if expected_source_frames >= 2 else fps
+    else:
+        if not np.isfinite(fps) or fps <= 0 or count < 2:
+            raise SystemExit(
+                f"Cosmos requires a valid source video frame rate and frame count, got {count} frames @ {fps:g}fps"
+            )
+        video_duration = count / fps
+        effective_fps = fps
+
+    if not np.isfinite(effective_fps) or effective_fps <= 0 or expected_source_frames < 2:
+        raise SystemExit(
+            f"Cosmos requires a valid source video frame rate and frame count, "
+            f"got {expected_source_frames} frames @ {effective_fps:g}fps"
+        )
+
+    expected_duration = anno_count / expected_fps
+    duration_tol = min(0.25, max(0.08, 0.35 * expected_duration))
+    if abs(video_duration - expected_duration) > duration_tol:
+        raise SystemExit(
+            f"Cosmos video duration {video_duration:.3f}s ({expected_source_frames} frames @ {effective_fps:g}fps) "
+            f"disagrees with {anno_count}-frame {expected_fps:g}fps result duration {expected_duration:.3f}s "
+            f"(tolerance {duration_tol:.2f}s)"
+        )
+
+    if is_vfr:
+        rounded = round(effective_fps)
+        output_fps = (
+            float(rounded)
+            if (15 <= rounded <= 120 and abs(effective_fps - rounded) <= 0.25)
+            else max(expected_fps, float(effective_fps))
+        )
+        output_count = max(1, int(round(video_duration * output_fps)))
+        return {
+            "timestamp_aligned": True,
+            "is_vfr": True,
+            "video_fps": output_fps,
+            "video_count": output_count,
+            "expected_source_frames": expected_source_frames,
+            "probed_pts": pts_times,
+        }
+
+    output_fps = float(fps) if (np.isfinite(fps) and fps > 0) else float(effective_fps)
+    return {
+        "timestamp_aligned": True,
+        "is_vfr": False,
+        "video_fps": output_fps,
+        "video_count": expected_source_frames,
+        "expected_source_frames": expected_source_frames,
+        "probed_pts": pts_times,
+    }
 
 
 def _source_skeleton_pixels(joints_world: np.ndarray, direct_pixels: np.ndarray, pose: np.ndarray,
@@ -1664,6 +2071,8 @@ def main() -> int:
     parser.add_argument("--layout", choices=("three-pane", "two-pane"), default="three-pane",
                         help="three-pane (default, 1920x1080): overlay | follow view | measured camera/hands; "
                              "two-pane: overlay | follow view at the source size")
+    parser.add_argument("--strict-video-fps", action="store_true",
+                        help="require exact 1:1 processed 15fps video match (used for saved e2e bundles)")
     args = parser.parse_args()
     three_pane = args.layout == "three-pane"
     world_up = None
@@ -1705,103 +2114,115 @@ def main() -> int:
         raise SystemExit(f"video does not exist: {video_path}")
 
     capture = None
+    writer = None
+    temp_output: Path | None = None
     source_width = source_height = None
-    fps = _output_fps(document, args.fps)
-    capture = cv2.VideoCapture(str(video_path))
-    if not capture.isOpened():
-        if downloaded_video_dir is not None:
-            shutil.rmtree(downloaded_video_dir, ignore_errors=True)
-        raise SystemExit(f"cannot open video: {video_path}")
-    source_width = int(capture.get(cv2.CAP_PROP_FRAME_WIDTH))
-    source_height = int(capture.get(cv2.CAP_PROP_FRAME_HEIGHT))
-    _validate_source_video(document, capture)
-
-    if three_pane:
-        output_width = int(args.width or 1920)
-        output_height = int(args.height or 1080)
-    else:
-        output_width = int(args.width or source_width or 1920)
-        output_height = int(args.height or source_height or 1080)
-    output_width -= output_width % 2
-    output_height -= output_height % 2
-    band_height = _caption_band(output_height)
-    pane_height = output_height - band_height
-    pane_width = output_width // 2
-    if three_pane:
-        layout = _three_pane_layout(output_width, output_height)
-        overlay_rect, world_rect, body_rect = layout["panes"]
-        world_size = (world_rect[2], pane_height)
-        title_scale = min(pane_height / _THREE_PANE_REF[1], output_width / _THREE_PANE_REF[0])
-    else:
-        world_size = (pane_width, pane_height)
-
-    start = max(0, int(args.start_frame) - 1)
-    stop = frame_count if args.max_frames is None else min(frame_count, start + max(0, int(args.max_frames)))
-    if start >= stop:
-        raise SystemExit("empty render range")
-    if capture is not None:
-        capture.set(cv2.CAP_PROP_POS_FRAMES, start)
-
-    args.output.parent.mkdir(parents=True, exist_ok=True)
-    writer = cv2.VideoWriter(str(args.output), cv2.VideoWriter_fourcc(*"mp4v"), fps, (output_width, output_height))
-    if not writer.isOpened():
-        raise SystemExit(f"cannot open writer: {args.output}")
-
-    centers = np.where(pose_valid[:, None], poses[:, :3, 3], np.nan)
-    # The observer track is solved offline from every valid camera pose and
-    # every hand joint, so per-frame rendering only looks its view up.
-    world_cam_verts, _ = _build_cinema_camera(s=0.085)
-    views, track = _follow_view_track(poses, pose_valid, joints, world_cam_verts, world_size[0], world_size[1],
-                                      fps=fps, world_up=world_up)
-    if three_pane:
-        # Same up vector as the follow view: both 3D panes stand on one gravity.
-        body_pane = _body_pane_module().BodyPane(poses, pose_valid, joints, track["up"], fps,
-                                                 (body_rect[2], pane_height))
-        crop = _overlay_crop(joints_px, (source_width, source_height), (overlay_rect[2], pane_height),
-                             start, stop)
-    world_background = _spatial_background(*world_size)
-    gravity = track["gravity"]
-    print("world-up: branch={} eigen_ratio={:.2f} up=[{:.4f}, {:.4f}, {:.4f}] observer_side={}".format(
-        gravity["branch"], float(gravity["eigen_ratio"]), *[float(v) for v in track["up"]],
-        "camera-left" if track["side"] < 0 else "camera-right"))
-    cursor = 0
-    while cursor < len(subtitles) and int(subtitles[cursor]["起始帧"][1]) < start + 1:
-        cursor += 1
-    # Labels are indexed by the full video's presentation timeline: decoding
-    # starts at frame 0 whenever labels are present, even for a subrange render.
-    if label_segments is not None and start > 0:
-        capture.set(cv2.CAP_PROP_POS_FRAMES, 0)
-    clock = _LabelClock(args.timing_policy) if label_segments is not None else None
-    source_mesh_faces = 0
-    world_mesh_faces = 0
+    anno_fps = _output_fps(document, args.fps)
     try:
-        for frame_index in range(0 if clock is not None else start, stop):
-            ok, source = capture.read()
-            if not ok:
-                if _is_cosmos(document):
-                    raise SystemExit(f"cannot decode Cosmos processed video frame {frame_index}")
-                source = np.full((source_height or output_height, source_width or output_width, 3), 35, dtype=np.uint8)
-            if clock is not None:
-                label_time = clock.tick(capture, frame_index)
-                if frame_index < start:
-                    continue
-                label_lines = _label_lines_for_frame(label_segments, label_time, label_prefix, output_width - 36)
-            else:
-                label_lines = None
+        capture = cv2.VideoCapture(str(video_path))
+        if not capture.isOpened():
+            raise SystemExit(f"cannot open video: {video_path}")
+        source_width = int(capture.get(cv2.CAP_PROP_FRAME_WIDTH))
+        source_height = int(capture.get(cv2.CAP_PROP_FRAME_HEIGHT))
+        video_info = _validate_source_video(
+            document, capture, strict_video_fps=args.strict_video_fps, video_path=video_path
+        )
+        timestamp_aligned = bool(video_info["timestamp_aligned"])
+        is_vfr = bool(video_info["is_vfr"])
+        probed_pts = video_info["probed_pts"]
+        expected_source_frames = int(video_info["expected_source_frames"])
+        output_fps = float(video_info["video_fps"]) if timestamp_aligned else anno_fps
+        total_frames = int(video_info["video_count"]) if timestamp_aligned else frame_count
 
-            frame_joints: list[np.ndarray] = [joints[0][frame_index], joints[1][frame_index]]
+        if is_vfr and label_segments is not None and args.timing_policy == "cfr_verified":
+            raise SystemExit(
+                "video is not constant-frame-rate; timing_policy=cfr_verified does not apply"
+            )
+
+        if three_pane:
+            output_width = int(args.width or 1920)
+            output_height = int(args.height or 1080)
+        else:
+            output_width = int(args.width or source_width or 1920)
+            output_height = int(args.height or source_height or 1080)
+        output_width -= output_width % 2
+        output_height -= output_height % 2
+        band_height = _caption_band(output_height)
+        pane_height = output_height - band_height
+        pane_width = output_width // 2
+        if three_pane:
+            layout = _three_pane_layout(output_width, output_height)
+            overlay_rect, world_rect, body_rect = layout["panes"]
+            world_size = (world_rect[2], pane_height)
+            title_scale = min(pane_height / _THREE_PANE_REF[1], output_width / _THREE_PANE_REF[0])
+        else:
+            world_size = (pane_width, pane_height)
+
+        start = max(0, int(args.start_frame) - 1)
+        stop = total_frames if args.max_frames is None else min(total_frames, start + max(0, int(args.max_frames)))
+        if start >= stop:
+            raise SystemExit("empty render range")
+        if capture is not None and not timestamp_aligned:
+            capture.set(cv2.CAP_PROP_POS_FRAMES, start)
+
+        args.output.parent.mkdir(parents=True, exist_ok=True)
+        temp_fd, temp_output_str = tempfile.mkstemp(
+            prefix=".ego-render-",
+            suffix=args.output.suffix or ".mp4",
+            dir=str(args.output.parent),
+        )
+        os.close(temp_fd)
+        temp_output = Path(temp_output_str)
+        writer = cv2.VideoWriter(str(temp_output), cv2.VideoWriter_fourcc(*"mp4v"), output_fps, (output_width, output_height))
+        if not writer.isOpened():
+            raise SystemExit(f"cannot open writer: {args.output}")
+
+        centers = np.where(pose_valid[:, None], poses[:, :3, 3], np.nan)
+        # The observer track is solved offline from every valid camera pose and
+        # every hand joint (sampled at anno_fps), so per-frame rendering only looks its view up.
+        world_cam_verts, _ = _build_cinema_camera(s=0.085)
+        views, track = _follow_view_track(poses, pose_valid, joints, world_cam_verts, world_size[0], world_size[1],
+                                          fps=anno_fps, world_up=world_up)
+        if three_pane:
+            # Same up vector as the follow view: both 3D panes stand on one gravity.
+            body_pane = _body_pane_module().BodyPane(poses, pose_valid, joints, track["up"], anno_fps,
+                                                     (body_rect[2], pane_height))
+            crop_start, crop_stop = (0, frame_count) if timestamp_aligned else (start, stop)
+            crop = _overlay_crop(joints_px, (source_width, source_height), (overlay_rect[2], pane_height),
+                                 crop_start, crop_stop)
+        world_background = _spatial_background(*world_size)
+        gravity = track["gravity"]
+        print("world-up: branch={} eigen_ratio={:.2f} up=[{:.4f}, {:.4f}, {:.4f}] observer_side={}".format(
+            gravity["branch"], float(gravity["eigen_ratio"]), *[float(v) for v in track["up"]],
+            "camera-left" if track["side"] < 0 else "camera-right"))
+        cursor = 0
+        while cursor < len(subtitles) and int(subtitles[cursor]["起始帧"][1]) < start + 1:
+            cursor += 1
+        # Labels and timestamp-aligned videos index by the full video's presentation
+        # timeline: decoding starts at frame 0 even for a subrange render.
+        if (label_segments is not None or timestamp_aligned) and start > 0:
+            capture.set(cv2.CAP_PROP_POS_FRAMES, 0)
+        clock = _LabelClock(args.timing_policy) if (label_segments is not None and not is_vfr) else None
+        source_mesh_faces = 0
+        world_mesh_faces = 0
+        rendered = 0
+
+        def _render_and_write(source_frame: np.ndarray, anno_index: int, out_frame_index: int,
+                              label_lines: list[str] | None) -> None:
+            nonlocal source_mesh_faces, world_mesh_faces, cursor, rendered
+            frame_joints: list[np.ndarray] = [joints[0][anno_index], joints[1][anno_index]]
             meshes: list[np.ndarray | None] = [None, None]
             for side in range(2):
                 meshes[side], drawn = _render_source_hand(
-                    source, side, frame_joints[side], joints_px[side][frame_index],
-                    betas[side][frame_index], poses[frame_index], intrinsic, bool(pose_valid[frame_index]), assets,
+                    source_frame, side, frame_joints[side], joints_px[side][anno_index],
+                    betas[side][anno_index], poses[anno_index], intrinsic, bool(pose_valid[anno_index]), assets,
                 )
                 source_mesh_faces += drawn
 
-            if pose_valid[frame_index]:
-                world = _render_world(world_size, poses[frame_index], centers, frame_index, frame_joints, meshes, assets,
-                                      [betas[0][frame_index], betas[1][frame_index]], intrinsic,
-                                      (source_width, source_height), view=views[frame_index],
+            if pose_valid[anno_index]:
+                world = _render_world(world_size, poses[anno_index], centers, anno_index, frame_joints, meshes, assets,
+                                      [betas[0][anno_index], betas[1][anno_index]], intrinsic,
+                                      (source_width, source_height), view=views[anno_index],
                                       floor=track["floor"], background=world_background)
                 for side, side_name in ((0, "left"), (1, "right")):
                     if meshes[side] is not None:
@@ -1811,24 +2232,24 @@ def main() -> int:
                 cv2.putText(world, "camera pose unavailable", (20, 44), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 215, 255), 2, cv2.LINE_AA)
 
             structured, narrative, cursor = _subtitle_for_frame(
-                subtitles, frame_index, cursor, cosmos=_is_cosmos(document)
+                subtitles, anno_index, cursor, cosmos=_is_cosmos(document)
             )
             canvas = np.full((output_height, output_width, 3), 20, dtype=np.uint8)
             if three_pane:
                 x, y, w, h = crop
                 canvas[:pane_height, :overlay_rect[2]] = cv2.resize(
-                    source[y:y + h, x:x + w], (overlay_rect[2], pane_height), interpolation=cv2.INTER_AREA)
+                    source_frame[y:y + h, x:x + w], (overlay_rect[2], pane_height), interpolation=cv2.INTER_AREA)
                 canvas[:pane_height, world_rect[0]:world_rect[0] + world_rect[2]] = world
                 faces = [assets.faces(name) if meshes[side] is not None else None
                          for side, name in ((0, "left"), (1, "right"))]
                 canvas[:pane_height, body_rect[0]:body_rect[0] + body_rect[2]] = body_pane.render(
-                    frame_index, frame_joints, meshes, faces)
+                    anno_index, frame_joints, meshes, faces)
                 for rect in (world_rect, body_rect):
                     canvas[:pane_height, max(0, rect[0] - 1):rect[0] + 1] = 60
                 for rect, title in zip(layout["panes"], _THREE_PANE_TITLES):
                     _draw_pane_title(canvas, rect[0], title, title_scale)
             else:
-                canvas[:pane_height, :pane_width] = _resize_to_contain(source, pane_width, pane_height)
+                canvas[:pane_height, :pane_width] = _resize_to_contain(source_frame, pane_width, pane_height)
                 canvas[:pane_height, pane_width:pane_width * 2] = world
                 title_size = max(30, int(round(pane_height * 0.043)))
                 left_title = "Hand joints overlay"
@@ -1836,18 +2257,108 @@ def main() -> int:
                 _put_text_mixed(canvas, left_title, (24, 64), title_size, (255, 255, 255), 2)
                 _put_text_mixed(canvas, right_title, (pane_width + 24, 64), title_size, (255, 255, 255), 2)
             _draw_projection_notice(canvas[:pane_height, :overlay_rect[2] if three_pane else pane_width], intrinsic)
-            _draw_subtitle(canvas, structured, narrative, frame_index, frame_count, band_height,
+            _draw_subtitle(canvas, structured, narrative, out_frame_index, total_frames, band_height,
                            label_lines=label_lines, label_notice=label_notice)
             writer.write(canvas)
-    finally:
+            rendered += 1
+
+        if timestamp_aligned and is_vfr:
+            # Resample variable-frame-rate input onto a constant CFR output timeline
+            # t_out = out_idx / output_fps so video motion, 15 Hz pose overlay, and
+            # ar-wgo.json real-second captions stay 100% locked to playback time.
+            src_clock = _MonotonicFrameClock(output_fps, probed_pts=probed_pts)
+            decoded_src = 0
+
+            def _read_next_src():
+                nonlocal decoded_src
+                ok_src, frm = capture.read()
+                if not ok_src:
+                    if expected_source_frames > 0 and decoded_src < expected_source_frames:
+                        raise RuntimeError(
+                            f"truncated or corrupt source video: decoded {decoded_src} of "
+                            f"{expected_source_frames} expected frames"
+                        )
+                    return None
+                t_val = src_clock.tick(capture, decoded_src)
+                decoded_src += 1
+                return t_val, frm
+
+            curr = _read_next_src()
+            if curr is None:
+                raise RuntimeError("truncated or corrupt source video: decoded 0 frames")
+            nxt = _read_next_src()
+            for out_idx in range(start, stop):
+                t_out = out_idx / output_fps
+                while nxt is not None and abs(nxt[0] - t_out) <= abs(curr[0] - t_out):
+                    curr = nxt
+                    nxt = _read_next_src()
+                anno_index = min(frame_count - 1, max(0, int(round(t_out * anno_fps))))
+                label_lines = (
+                    _label_lines_for_frame(label_segments, t_out, label_prefix, output_width - 36)
+                    if label_segments is not None
+                    else None
+                )
+                _render_and_write(curr[1].copy(), anno_index, out_idx, label_lines)
+            if stop == total_frames:
+                while nxt is not None:
+                    nxt = _read_next_src()
+                if expected_source_frames > 0 and decoded_src < expected_source_frames:
+                    raise RuntimeError(
+                        f"truncated or corrupt source video: decoded {decoded_src} of "
+                        f"{expected_source_frames} expected frames"
+                    )
+        else:
+            frame_clock = _MonotonicFrameClock(output_fps, probed_pts=probed_pts) if timestamp_aligned else None
+            for frame_index in range(0 if (clock is not None or timestamp_aligned) else start, stop):
+                ok, source = capture.read()
+                if not ok:
+                    raise RuntimeError(
+                        f"truncated or corrupt source video: decoded {frame_index} of {stop} expected frames"
+                    )
+                if timestamp_aligned:
+                    assert frame_clock is not None
+                    t_sec = frame_clock.tick(capture, frame_index)
+                    anno_index = min(frame_count - 1, max(0, int(round(t_sec * anno_fps))))
+                else:
+                    anno_index = frame_index
+                if clock is not None:
+                    label_time = clock.tick(capture, frame_index)
+                    if frame_index < start:
+                        continue
+                    label_lines = _label_lines_for_frame(label_segments, label_time, label_prefix, output_width - 36)
+                else:
+                    if frame_index < start:
+                        continue
+                    label_lines = None
+                _render_and_write(source, anno_index, frame_index, label_lines)
+
+        expected_rendered = stop - start
+        if rendered != expected_rendered:
+            raise RuntimeError(
+                f"incomplete render: wrote {rendered} of {expected_rendered} expected frames"
+            )
+        real_writer = type(writer).__module__.startswith("cv2")
         writer.release()
+        writer = None
+        if temp_output.is_file() and temp_output.stat().st_size > 0:
+            os.replace(str(temp_output), str(args.output))
+            temp_output = None
+        elif real_writer:
+            raise RuntimeError("renderer produced an empty output MP4")
+    finally:
+        if writer is not None:
+            writer.release()
         if capture is not None:
             capture.release()
+        if temp_output is not None and temp_output.exists():
+            try:
+                temp_output.unlink()
+            except OSError:
+                pass
         if downloaded_video_dir is not None:
             shutil.rmtree(downloaded_video_dir, ignore_errors=True)
 
-    rendered = stop - start
-    print(f"wrote {args.output} ({rendered} frames, source frames {start + 1}-{stop}, {output_width}x{output_height} @ {fps:g}fps)")
+    print(f"wrote {args.output} ({rendered} frames, source frames {start + 1}-{start + rendered}, {output_width}x{output_height} @ {output_fps:g}fps)")
     print(f"mesh triangles drawn: source={source_mesh_faces}, world_candidates={world_mesh_faces}")
     if sidecar is not None:
         print(json.dumps({"labeling_sha256": sidecar["content_sha256"],

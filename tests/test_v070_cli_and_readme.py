@@ -1,4 +1,6 @@
 """Tests for SDK v0.7.0 CLI ergonomics, unified job_id artifacts, intrinsics helper, and README CLI parity."""
+from test_ego_anno import network  # noqa: F401 — pytest fixture registration
+
 import hashlib
 import json
 from pathlib import Path
@@ -10,10 +12,10 @@ import uuid
 import pytest
 
 import ego_anno
-from ego_anno import cli, client
+from ego_anno import cli
 from ego_anno.client import load_intrinsics
 
-from test_ego_anno import COS_HOST, DOWNLOAD_URL, IDEM, JOB, Response, WEB_KEY, fields, network, videos  # noqa: F401
+from test_ego_anno import COS_HOST, DOWNLOAD_URL, IDEM, JOB, Response, WEB_KEY, fields, videos  # noqa: F401
 
 README_PATH = Path(__file__).resolve().parents[1] / "README.md"
 
@@ -41,7 +43,7 @@ def test_load_intrinsics_accepts_direct_matrix_and_camera_json_formats(tmp_path)
             load_intrinsics(bad)
 
 
-def test_results_and_download_artifact_prefer_job_id_artifacts_with_404_fallback(network, tmp_path):
+def test_results_and_download_artifact_prefer_job_id_artifacts_with_404_fallback(network, tmp_path):  # noqa: F811 — imported pytest fixture
     queues, opened = network
     listing = {
         "job_id": JOB,
@@ -89,7 +91,7 @@ def test_results_and_download_artifact_prefer_job_id_artifacts_with_404_fallback
     assert opened[6][1].writes[0] == ("request", "GET", f"/uploads/{IDEM}/results/dm-native-result.json")
 
 
-def test_download_all_fetches_receipt_and_all_listed_artifacts(network, tmp_path):
+def test_download_all_fetches_receipt_and_all_listed_artifacts(network, tmp_path):  # noqa: F811 — imported pytest fixture
     queues, _ = network
     receipt = b'{"schema":"cosmos-kit-e2e-receipt/v1","status":"succeeded"}'
     dm = b'{"schema":"cosmos-handhead-window/v1"}'
@@ -144,7 +146,7 @@ def test_cli_intrinsics_and_download_all_wiring(monkeypatch):
 
 
 def test_every_cli_example_in_readme_parses_cleanly(monkeypatch):
-    """Argparse smoke test: every ego-anno / anneal command in README.md must parse cleanly."""
+    """Argparse smoke test: every ego-anno / anneal command in packages/client/README.md must parse cleanly."""
     text = README_PATH.read_text(encoding="utf-8")
     blocks = re.findall(r"```bash\n(.*?)```", text, flags=re.DOTALL)
     commands = []
@@ -177,10 +179,10 @@ def test_every_cli_example_in_readme_parses_cleanly(monkeypatch):
         inst.request_render.return_value = {"status": "queued"}
         for tokens in commands:
             argv = [env_subs.get(tok, tok) for tok in tokens[1:]]
-            if argv == ["--help"]:
+            if argv in (["--help"], ["--version"], ["-V"]):
                 with pytest.raises(SystemExit) as exc:
                     cli.main(argv)
-                assert exc.value.code == 0, f"README command failed --help: {tokens}"
+                assert exc.value.code == 0, f"README command failed --help/--version: {tokens}"
             else:
                 code = cli.main(argv)
                 assert code == 0, f"README command failed to parse/dispatch: {tokens}"
