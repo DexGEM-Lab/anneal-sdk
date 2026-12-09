@@ -506,14 +506,8 @@ def probe_stream(path: Path, ffprobe: str) -> StreamInfo:
     )
 
 
-def _probe_measured_fps(
-    path: Path,
-    ffprobe: str,
-    duration_sec: Optional[float],
-) -> Optional[float]:
-    """Measure source FPS via actual decoded frame count when avg_frame_rate is absent."""
-    if duration_sec is None or not math.isfinite(duration_sec) or duration_sec <= 0:
-        return None
+def count_video_frames(path: Path, ffprobe: str) -> Optional[int]:
+    """Return exact decoded video frame count via ``ffprobe -count_frames``."""
     resolved = path.resolve()
     command = [
         ffprobe,
@@ -536,7 +530,18 @@ def _probe_measured_fps(
     streams = data.get("streams")
     if not isinstance(streams, list) or not streams or not isinstance(streams[0], dict):
         return None
-    nb_read_frames = _parse_positive_int(streams[0].get("nb_read_frames"))
+    return _parse_positive_int(streams[0].get("nb_read_frames"))
+
+
+def _probe_measured_fps(
+    path: Path,
+    ffprobe: str,
+    duration_sec: Optional[float],
+) -> Optional[float]:
+    """Measure source FPS via actual decoded frame count when avg_frame_rate is absent."""
+    if duration_sec is None or not math.isfinite(duration_sec) or duration_sec <= 0:
+        return None
+    nb_read_frames = count_video_frames(path, ffprobe)
     if nb_read_frames is None:
         return None
     fps = nb_read_frames / duration_sec
@@ -807,6 +812,48 @@ def _transcode_to_15fps_cfr(src: Path, dst: Path, ffmpeg: str, *, threads: int) 
             f"video_normalization_failed: ffmpeg produced an empty file for {src.name}.",
             code="video_normalization_failed",
         )
+
+
+def normalize_long_video_to_15fps_cfr(
+    src: Path,
+    dst: Path,
+    *,
+    ffmpeg: str,
+    ffprobe: str,
+    info: Optional[StreamInfo] = None,
+    threads: Optional[int] = None,
+) -> int:
+    """Normalize an arbitrarily long clip (>16s) once to 15 fps CFR and return exact frame count."""
+    stream_info = info if info is not None else probe_stream(src, ffprobe)
+    if stream_info.width % 2 != 0 or stream_info.height % 2 != 0:
+        raise MediaNormalizationError(
+            f"video_normalization_failed: {stream_info.path.name} has odd dimensions "
+            f"({stream_info.width}x{stream_info.height}); even width and height are required "
+            "for H.264 yuv420p normalization.",
+            code="video_normalization_failed",
+        )
+    if stream_info.effective_fps is not None and not (
+        MIN_SOURCE_FPS <= stream_info.effective_fps <= MAX_SOURCE_FPS
+    ):
+        raise MediaNormalizationError(
+            f"unsupported_source_fps: {stream_info.path.name} has frame rate "
+            f"{stream_info.effective_fps:.2f} fps; supported source frame rate range is 5–120 fps.",
+            code="unsupported_source_fps",
+        )
+    worker_threads = threads if threads is not None else min(4, os.cpu_count() or 1)
+    _transcode_to_15fps_cfr(src, dst, ffmpeg, threads=worker_threads)
+    norm_info = probe_stream(dst, ffprobe)
+    if norm_info.nb_frames is not None and norm_info.nb_frames > 0:
+        return norm_info.nb_frames
+    counted = count_video_frames(dst, ffprobe)
+    if counted is not None and counted > 0:
+        return counted
+    if norm_info.duration_sec is not None and norm_info.duration_sec > 0:
+        return int(round(norm_info.duration_sec * TARGET_FPS))
+    raise MediaNormalizationError(
+        f"video_normalization_failed: could not determine 15 fps frame count for {dst.name}.",
+        code="video_normalization_failed",
+    )
 
 
 def _format_bytes(size: int) -> str:

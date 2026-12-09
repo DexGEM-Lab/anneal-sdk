@@ -178,12 +178,28 @@ class Multipart:
 
         try:
             # Files use inert names, independent of the user's path or basename.
-            for name, path, content_type in files:
+            # Enforce at most one `imu` part per package so the 32 MiB decompressed
+            # IMU cap bounds the entire upload against multi-part zip amplification.
+            imu_parts = 0
+            for entry in files:
+                if len(entry) == 4:
+                    name, path, content_type, part_filename = entry
+                    if not isinstance(part_filename, str) or not re.fullmatch(
+                        r"[A-Za-z0-9._-]{1,64}", part_filename
+                    ):
+                        raise ClientError("invalid multipart part filename")
+                else:
+                    name, path, content_type = entry
+                    part_filename = name + ".bin"
+                if name == "imu":
+                    imu_parts += 1
+                    if imu_parts > 1:
+                        raise ClientError("at most one imu part is allowed per multipart upload")
                 with open(path, "rb") as handle:
                     before = os.fstat(handle.fileno())
                     if before.st_size > MAX_OBJECT_BYTES - self.length:
                         raise ClientError("multipart upload exceeds the 64 MiB single-PUT limit")
-                    write(head(name, name + ".bin", content_type))
+                    write(head(name, part_filename, content_type))
                     remaining = before.st_size
                     while remaining:
                         chunk = handle.read(min(CHUNK_SIZE, remaining))

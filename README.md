@@ -1,30 +1,30 @@
-# ego-anno / anneal client 0.8.0
+# ego-anno / anneal client 0.9.0
 
 > **Read-only release mirror**: This repository (`DexGEM-Lab/anneal-sdk`) is an automated read-only release mirror generated from Anneal's single-source SDK package.
 >
-> - Install wheel from GitHub Releases: `python3 -m pip install "https://github.com/DexGEM-Lab/anneal-sdk/releases/download/v0.8.0/ego_anno_client-0.8.0-py3-none-any.whl"`
+> - Install wheel from GitHub Releases: `python3 -m pip install "https://github.com/DexGEM-Lab/anneal-sdk/releases/download/v0.9.0/ego_anno_client-0.9.0-py3-none-any.whl"`
 > - Or clone and install: `git clone https://github.com/DexGEM-Lab/anneal-sdk.git && cd anneal-sdk && python3 -m pip install .`
 > - See [`NOTICE.md`](./NOTICE.md) for mirror policy.
 
 Python 3.8+ SDK and CLI (`ego-anno` or its alias `anneal`) for **Anneal's unified E2E AR+DM annotation service** and local offline visualization.
 
-Every active account and Web API key with annotation credits uses this same service. Submission, polling, and artifact downloads use only the Python standard library; no private repository, Kit directory, or model/GPU dependency is required to submit. When system `ffmpeg` and `ffprobe` are on `PATH`, `ego-anno submit` automatically normalizes 5–120 fps (or VFR) videos to 15 fps CFR while leaving already-valid 15 fps CFR clips byte-identical (zero re-encoding); if `ffmpeg`/`ffprobe` are absent, submission falls back gracefully to uploading original bytes.
+Every active account and Web API key with annotation credits uses this same service. Submission, IMU/metadata preflight, long-video chunking, polling, and artifact downloads use only the Python standard library; no private repository, Kit directory, or model/GPU dependency is required to submit. When system `ffmpeg` and `ffprobe` are on `PATH`, `ego-anno submit` automatically normalizes 5–120 fps (or VFR) videos to 15 fps CFR while leaving already-valid 15 fps CFR clips byte-identical (zero re-encoding); if `ffmpeg`/`ffprobe` are absent, submission falls back gracefully to uploading original bytes.
 
 ## Install and authenticate
 
-Install the standalone Python package directly from the hosted release downloads:
+Install the standalone Python package from the hosted release downloads (or from the public read-only GitHub mirror at **https://github.com/DexGEM-Lab/anneal-sdk**):
 
-### Direct wheel or source download (`https://anneal.dex-gem.com/client/v0.8.0/`)
+### Direct wheel or source download (`https://anneal.dex-gem.com/client/v0.9.0/`)
 
 ```bash
 # Core client (stdlib only, no numerical dependencies):
-python3 -m pip install "https://anneal.dex-gem.com/client/v0.8.0/ego_anno_client-0.8.0-py3-none-any.whl"
+python3 -m pip install "https://anneal.dex-gem.com/client/v0.9.0/ego_anno_client-0.9.0-py3-none-any.whl"
 
 # With optional offline visualization ([render]: numpy + opencv-python-headless):
-python3 -m pip install "ego-anno-client[render] @ https://anneal.dex-gem.com/client/v0.8.0/ego_anno_client-0.8.0-py3-none-any.whl"
+python3 -m pip install "ego-anno-client[render] @ https://anneal.dex-gem.com/client/v0.9.0/ego_anno_client-0.9.0-py3-none-any.whl"
 
 # Or install from the source tarball:
-python3 -m pip install "https://anneal.dex-gem.com/client/v0.8.0/ego_anno_client-0.8.0.tar.gz"
+python3 -m pip install "https://anneal.dex-gem.com/client/v0.9.0/ego_anno_client-0.9.0.tar.gz"
 ```
 
 Verify installation (both `ego-anno` and `anneal` invoke the same CLI):
@@ -54,7 +54,10 @@ Submit **5–120 fps** (CFR or VFR) clips whose duration yields **31–241 frame
   - If `ffmpeg`/`ffprobe` are not installed on `PATH`, the SDK emits a one-line stderr notice and uploads the original video bytes untouched.
 - **Stereo (default)**: synchronized left/right videos (matching resolution, display rotation, start time within 0.005 s, and source duration within 0.05 s — note that the 0.05 s source duration tolerance still requires identical final frame counts after 15 Hz rounding) plus real stereo calibration JSON.
 - **Mono**: single video in `--left`, optionally paired with `--intrinsics` (when omitted, the model uses a learned null camera token and produces 3D camera-frame hands and integrated head trajectory without 2D image-plane projection). Mono requires `DLC_MONO_ENABLED` on the target deployment (`422 input_mode_unavailable` if disabled).
-- **IMU is NOT supported** in current E2E production. There are no legacy `--video`, `--prompt`, `--camera`, or DAG submission options.
+- **Optional head IMU (`--imu`, v0.9.0)**: pass a `wsyz-imu-npz/v1` `.npz` (primary) or `anneal-imu/v1` `.json` file (`≤ 16 MiB` compressed / `≤ 32 MiB` uncompressed). The SDK runs pure-stdlib local safety, zip-bomb, schema, gravity-unit, and timestamp preflight (zero `numpy`/`pickle` dependency) before upload. Server-side live IMU ingestion is capability-gated — query `client.capabilities()` (`GET /api/v1/annotation-jobs/capabilities`); deployments with IMU uploads disabled return `422 imu_not_supported`.
+- **Metadata preflight (`--strict-meta` / `meta_warnings`, v0.9.0)**: `submit` validates calibration, intrinsics, IMU summary, and duration locally before leasing, printing non-blocking `meta_warnings` to stderr (also recorded on `client.last_meta_warnings`). Pass `--strict-meta` to enforce strict calibration validation and fail closed on any metadata warning.
+- **Long-video `>16s` (`>241`-frame) auto-chunking (`--auto-chunk`, v0.9.0)**: clips longer than 241 frames at 15 fps (~16.07 s) are rejected by default, or split automatically with `--auto-chunk` into overlapping `31..241`-frame 15 fps CFR windows (`--chunk-overlap-frames 1..31`, default `1`; e.g., `31` for 31-frame overlap), slicing `wsyz-imu-npz/v1` IMU windows in lockstep and stitching per-chunk trajectories offline via `stitch_chunk_frame_series`.
+- There are no legacy `--video`, `--prompt`, `--camera`, or DAG submission options.
 
 ```bash
 # Stereo submission (default; auto-normalizes 5..120 fps to 15 fps CFR):
@@ -67,6 +70,15 @@ ego-anno submit --input-mode mono --left ./clip.mp4 --wait
 # Mono submission with camera intrinsics JSON:
 ego-anno submit --input-mode mono --left ./clip.mp4 \
   --intrinsics ./intrinsics.json --wait
+
+# Stereo submission with optional head IMU (.npz or .json) and strict metadata preflight:
+ego-anno submit --left ./left.mp4 --right ./right.mp4 \
+  --calibration ./calibration.json --imu ./head_imu.npz --strict-meta --wait
+
+# Long (>16s / >241 frames @15fps) video with automatic multi-window chunking:
+ego-anno submit --input-mode mono --left ./long_clip.mp4 \
+  --intrinsics ./intrinsics.json --auto-chunk --chunk-overlap-frames 31 --wait
+# (--chunk-overlap-frames accepts 1..31; omit it to use the default 1-frame overlap)
 
 # Opt out of automatic 15 fps normalization (upload exact bytes as-is):
 ego-anno submit --input-mode mono --left ./clip_15fps.mp4 --no-normalize-fps
@@ -134,15 +146,36 @@ ego-anno download-artifact "$JOB_ID" dm/native-result.json -o ./dm-native-result
 Python API:
 
 ```python
-from ego_anno import EgoAnnoClient
+from ego_anno import (
+    ChunkResult,
+    EgoAnnoClient,
+    plan_video_chunks,
+    stitch_chunk_frame_series,
+)
 
 client = EgoAnnoClient()  # reads EGO_ANNO_API_KEY
+
+# Optional: inspect server capabilities (e.g., IMU upload gating, chunk overlap bounds)
+caps = client.capabilities()
+
+# Standard <=16s submission (mono or stereo), with optional head IMU & strict preflight:
 job_id = client.submit_mono("clip.mp4", intrinsics="intrinsics.json")
-# Or stereo:
-# job_id = client.submit_stereo("left.mp4", "right.mp4", "calibration.json")
+# Or stereo with IMU:
+# job_id = client.submit_stereo(
+#     "left.mp4", "right.mp4", "calibration.json",
+#     imu="head_imu.npz", strict_meta=True,
+# )
 client.wait(job_id)
 files = client.download_all(job_id, "./out_dir")
 # files -> {"e2e-receipt.json": ..., "dm-native-result.json": ..., "ar-wgo.json": ...}
+
+# Long (>16s / >241-frame) submission with auto-chunking (returns list of job IDs):
+# chunk_job_ids = client.submit_mono(
+#     "long_clip.mp4", intrinsics="intrinsics.json",
+#     imu="head_imu.npz", auto_chunk=True, chunk_overlap_frames=31, wait=True,
+# )
+# windows = plan_video_chunks(total_frames, overlap_frames=31)
+# stitched = stitch_chunk_frame_series([ChunkResult(w, frames) for w, frames in ...])
 ```
 
 ## Local native rendering (`dm-native-result.json` + `ar-wgo.json`)

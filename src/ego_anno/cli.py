@@ -43,6 +43,13 @@ def main(argv=None):
         sub.add_argument("--pipeline", choices=("e2e",), default="e2e", help="E2E AR+DM only (default)")
         sub.add_argument("--params", help="native params JSON file; numerical/prompt overrides are forbidden")
         sub.add_argument("--intrinsics", help="mono only: camera intrinsics JSON ({fx,fy,cx,cy,image_size} or {K/source_K, image_size/source_size_wh})")
+        sub.add_argument("--imu", help="optional head IMU file (wsyz-imu-npz/v1 .npz or anneal-imu/v1 .json, <= 16 MiB)")
+        sub.add_argument("--strict-meta", action="store_true",
+                         help="enforce strict local metadata preflight and treat metadata warnings as errors")
+        sub.add_argument("--auto-chunk", action="store_true",
+                         help="automatically split >16s (>241-frame) videos into overlapping 31..241-frame chunks")
+        sub.add_argument("--chunk-overlap-frames", type=int, default=1,
+                         help="overlap frames between adjacent chunks when --auto-chunk is enabled (1..31, default: 1)")
         sub.add_argument("--duration-seconds", type=float, help="optional locally measured quote metadata, not billing authority")
         sub.add_argument("--task-id", help="optional safe task label; unchanged across retries")
         sub.add_argument("--idempotency-key")
@@ -108,6 +115,8 @@ def main(argv=None):
             parser.error("provide either --intrinsics or --params, not both")
         if args.command == "submit" and args.no_normalize_fps and args.save_normalized_dir is not None:
             parser.error("--save-normalized-dir cannot be combined with --no-normalize-fps")
+        if args.command == "submit" and not (1 <= args.chunk_overlap_frames <= 31):
+            parser.error("--chunk-overlap-frames must be between 1 and 31")
         if args.command == "wait" and args.interval <= 0:
             parser.error("--interval must be positive")
         if args.command == "render":
@@ -141,6 +150,13 @@ def main(argv=None):
             )
             if args.intrinsics is not None:
                 submit_kwargs["intrinsics"] = args.intrinsics
+            if args.imu is not None:
+                submit_kwargs["imu"] = args.imu
+            if args.strict_meta:
+                submit_kwargs["strict_meta"] = True
+            if args.auto_chunk:
+                submit_kwargs["auto_chunk"] = True
+                submit_kwargs["chunk_overlap_frames"] = args.chunk_overlap_frames
             client.submit_e2e(**submit_kwargs)
         elif args.command == "status":
             print(json.dumps(client.status(args.job_id), indent=2))
