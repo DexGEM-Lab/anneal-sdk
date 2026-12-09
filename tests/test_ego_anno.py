@@ -632,4 +632,4 @@ def test_stdlib_only_isolated_import_and_module_entrypoint():
     assert metadata["project"]["scripts"]["ego-anno"] == "ego_anno.cli:main"
     assert metadata["project"]["scripts"]["anneal"] == "ego_anno.cli:main"
     assert metadata["project"]["dependencies"] == []
-    assert metadata["project"]["version"] == ego_anno.__version__ == "0.9.0"
+    assert metadata["project"]["version"] == ego_anno.__version__ == "0.9.1"

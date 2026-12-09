@@ -7,6 +7,7 @@ import os
 import sys
 
 from . import __version__
+from .chunking import DEFAULT_OVERLAP_FRAMES, MAX_OVERLAP_FRAMES, MIN_OVERLAP_FRAMES
 from .client import EgoAnnoClient
 from .transport import SERVICE_URL, ClientError, check_response, connect, headers
 
@@ -48,8 +49,15 @@ def main(argv=None):
                          help="enforce strict local metadata preflight and treat metadata warnings as errors")
         sub.add_argument("--auto-chunk", action="store_true",
                          help="automatically split >16s (>241-frame) videos into overlapping 31..241-frame chunks")
-        sub.add_argument("--chunk-overlap-frames", type=int, default=1,
-                         help="overlap frames between adjacent chunks when --auto-chunk is enabled (1..31, default: 1)")
+        sub.add_argument(
+            "--chunk-overlap-frames",
+            type=int,
+            default=DEFAULT_OVERLAP_FRAMES,
+            help=(
+                "overlap frames between adjacent chunks when --auto-chunk is enabled "
+                "({}..{}, default: {})"
+            ).format(MIN_OVERLAP_FRAMES, MAX_OVERLAP_FRAMES, DEFAULT_OVERLAP_FRAMES),
+        )
         sub.add_argument("--duration-seconds", type=float, help="optional locally measured quote metadata, not billing authority")
         sub.add_argument("--task-id", help="optional safe task label; unchanged across retries")
         sub.add_argument("--idempotency-key")
@@ -115,8 +123,14 @@ def main(argv=None):
             parser.error("provide either --intrinsics or --params, not both")
         if args.command == "submit" and args.no_normalize_fps and args.save_normalized_dir is not None:
             parser.error("--save-normalized-dir cannot be combined with --no-normalize-fps")
-        if args.command == "submit" and not (1 <= args.chunk_overlap_frames <= 31):
-            parser.error("--chunk-overlap-frames must be between 1 and 31")
+        if args.command == "submit" and not (
+            MIN_OVERLAP_FRAMES <= args.chunk_overlap_frames <= MAX_OVERLAP_FRAMES
+        ):
+            parser.error(
+                "--chunk-overlap-frames must be between {} and {}".format(
+                    MIN_OVERLAP_FRAMES, MAX_OVERLAP_FRAMES
+                )
+            )
         if args.command == "wait" and args.interval <= 0:
             parser.error("--interval must be positive")
         if args.command == "render":

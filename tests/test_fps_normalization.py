@@ -88,7 +88,7 @@ def test_cli_version_flags(capsys):
             cli.main([flag])
         assert exc.value.code == 0
         out = capsys.readouterr().out.strip()
-        assert out == f"ego-anno {ego_anno.__version__}" == "ego-anno 0.9.0"
+        assert out == f"ego-anno {ego_anno.__version__}" == "ego-anno 0.9.1"
 
 
 def test_cli_normalize_flags_and_mutual_exclusion(monkeypatch):

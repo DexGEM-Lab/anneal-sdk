@@ -23,7 +23,7 @@ from .meta_validation import (
 )
 from .transport import ClientError, PinError, RetryableError
 
-__version__ = "0.9.0"
+__version__ = "0.9.1"
 
 __all__ = [
     "ChunkResult",

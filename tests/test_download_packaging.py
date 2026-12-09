@@ -15,23 +15,23 @@ def publisher(tmp_path):
     spec.loader.exec_module(module)
     dist = tmp_path / "dist"
     dist.mkdir()
-    names = ["ego_anno_client-0.9.0-py3-none-any.whl", "ego_anno_client-0.9.0.tar.gz"]
+    names = ["ego_anno_client-0.9.1-py3-none-any.whl", "ego_anno_client-0.9.1.tar.gz"]
     for name in names:
         (dist / name).write_bytes(("public fixture: " + name).encode())
     return module.ClientDownloads(tmp_path / "public"), dist, names
 
 
-def test_publication_index_and_checksums_use_one_explicit_090_release(publisher):
+def test_publication_index_and_checksums_use_one_explicit_091_release(publisher):
     publish, distributions, names = publisher
     publish.publish(distributions)
-    target = publish.output / "v0.9.0"
+    target = publish.output / "v0.9.1"
     index = (target / "index.html").read_text()
-    assert "https://anneal.dex-gem.com/client/v0.9.0/ego_anno_client-0.9.0-py3-none-any.whl" in index
-    assert "https://anneal.dex-gem.com/client/v0.9.0/ego_anno_client-0.9.0.tar.gz" in index
+    assert "https://anneal.dex-gem.com/client/v0.9.1/ego_anno_client-0.9.1-py3-none-any.whl" in index
+    assert "https://anneal.dex-gem.com/client/v0.9.1/ego_anno_client-0.9.1.tar.gz" in index
     # Escape the hyphen so the removed repository name stays absent from source searches.
     assert "anneal\x2dsdk" not in index
     commands = unescape(index)
-    base = "https://anneal.dex-gem.com/client/v0.9.0/"
+    base = "https://anneal.dex-gem.com/client/v0.9.1/"
     assert f'pip install "{base}{names[0]}"' in commands
     assert f'pip install "ego-anno-client[render] @ {base}{names[0]}"' in commands
     assert f'pip install "{base}{names[1]}"' in commands

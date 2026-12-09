@@ -309,24 +309,44 @@ def test_sdk_meta_validation_hard_rejects_warnings_and_strict_mode(tmp_path):
 # ---------------------------------------------------------------------------
 
 
-def test_plan_video_chunks_default_1_overlap_31_overlap_and_short_tail_safeguard():
+def test_plan_video_chunks_default_31_overlap_1_overlap_and_short_tail_safeguard():
+    assert chunking.DEFAULT_OVERLAP_FRAMES == 31
+
     # Single chunk <= 241
     single = plan_video_chunks(241)
     assert single == [ChunkWindow(index=0, start_frame=0, end_frame=241, overlap_with_prev=0)]
 
-    # Exact 1-frame overlap: [0, 241), [240, 481)
+    # Default overlap (31 frames) edge cases: 242, 451, 452, 661 frames
+    edge_242 = plan_video_chunks(242)
+    assert [(w.start_frame, w.end_frame, w.frame_count, w.overlap_with_prev) for w in edge_242] == [
+        (0, 241, 241, 0),
+        (210, 242, 32, 31),
+    ]
+    edge_451 = plan_video_chunks(451)
+    assert [(w.start_frame, w.end_frame, w.frame_count, w.overlap_with_prev) for w in edge_451] == [
+        (0, 241, 241, 0),
+        (210, 451, 241, 31),
+    ]
+    edge_452 = plan_video_chunks(452)
+    assert [(w.start_frame, w.end_frame, w.frame_count, w.overlap_with_prev) for w in edge_452] == [
+        (0, 241, 241, 0),
+        (210, 451, 241, 31),
+        (420, 452, 32, 31),
+    ]
+    # Default 31-frame overlap: step = 210 -> [0, 241), [210, 451), [420, 661)
+    ov31_default = plan_video_chunks(661)
+    assert [(w.start_frame, w.end_frame, w.overlap_with_prev) for w in ov31_default] == [
+        (0, 241, 0),
+        (210, 451, 31),
+        (420, 661, 31),
+    ]
+    assert plan_video_chunks(661, overlap_frames=31) == ov31_default
+
+    # Exact 1-frame overlap still supported explicitly: [0, 241), [240, 481)
     two = plan_video_chunks(481, overlap_frames=1)
     assert [(w.start_frame, w.end_frame, w.overlap_with_prev) for w in two] == [
         (0, 241, 0),
         (240, 481, 1),
-    ]
-
-    # 31-frame overlap: step = 210 -> [0, 241), [210, 451), [420, 661)
-    ov31 = plan_video_chunks(661, overlap_frames=31)
-    assert [(w.start_frame, w.end_frame, w.overlap_with_prev) for w in ov31] == [
-        (0, 241, 0),
-        (210, 451, 31),
-        (420, 661, 31),
     ]
 
     # Short-tail safeguard: 250 frames would leave 10 frames after [0, 241) with overlap=1;
@@ -336,9 +356,19 @@ def test_plan_video_chunks_default_1_overlap_31_overlap_and_short_tail_safeguard
         (0, 241, 241, 0),
         (219, 250, 31, 22),
     ]
+    # Short-tail safeguard with default overlap=31 when custom min_frames > 32:
+    # 242 frames would leave 32 frames at [210, 242); shifts back to [182, 242) (60 frames, overlap = 59 >= 31).
+    short_tail_custom_min = plan_video_chunks(242, min_frames=60)
+    assert [
+        (w.start_frame, w.end_frame, w.frame_count, w.overlap_with_prev)
+        for w in short_tail_custom_min
+    ] == [
+        (0, 241, 241, 0),
+        (182, 242, 60, 59),
+    ]
 
     # Sweep across many lengths and overlaps to prove universal invariants
-    for total in (31, 241, 242, 250, 270, 481, 485, 700, 1000):
+    for total in (31, 241, 242, 250, 270, 451, 452, 481, 485, 661, 700, 1000):
         for overlap in (1, 5, 15, 31):
             wins = plan_video_chunks(total, overlap_frames=overlap)
             assert wins[0].start_frame == 0
@@ -462,9 +492,43 @@ def test_stitch_chunk_frame_series_exact_frame_count_and_se3_continuity():
     x_after = stitched_pose["frames"][wins[1].start_frame + 1]["c2w"][0][3]
     assert x_before < x_at < x_after
 
+    # 3. Minimal multi-chunk edge case (242 frames) with default 31-frame overlap -> [0, 241) + [210, 242)
+    wins_242 = plan_video_chunks(242)
+    assert [(w.start_frame, w.end_frame, w.overlap_with_prev) for w in wins_242] == [
+        (0, 241, 0),
+        (210, 242, 31),
+    ]
+    stitched_242 = stitch_chunk_frame_series(
+        [
+            ChunkResult(window=w, frames=[[float(i)] for i in range(w.start_frame, w.end_frame)])
+            for w in wins_242
+        ]
+    )
+    assert stitched_242["total_frames"] == 242
+    assert len(stitched_242["frames"]) == 242
+    assert stitched_242["overlaps"] == [31]
+    assert stitched_242["frames"][-1][0] == pytest.approx(241.0)
+
 
 def test_cli_flags_imu_strict_meta_and_auto_chunk(monkeypatch):
     monkeypatch.setenv("EGO_ANNO_API_KEY", WEB_KEY)
+    # Default --chunk-overlap-frames when omitted must be 31
+    with mock.patch.object(cli, "EgoAnnoClient") as constructor:
+        rc = cli.main(
+            [
+                "submit",
+                "--input-mode",
+                "mono",
+                "--left",
+                "clip.mp4",
+                "--auto-chunk",
+            ]
+        )
+        assert rc == 0
+        kw = constructor.return_value.submit_e2e.call_args.kwargs
+        assert kw["auto_chunk"] is True
+        assert kw["chunk_overlap_frames"] == 31
+
     with mock.patch.object(cli, "EgoAnnoClient") as constructor:
         rc = cli.main(
             [
@@ -673,8 +737,9 @@ def test_auto_chunk_30fps_20s_video_real_ffmpeg_timing_and_no_double_reencode(tm
     assert len(recursive_calls) == 2
     # Recursive chunk submissions MUST receive normalize_fps=False (zero double re-encode).
     assert all(call["normalize_fps"] is False for call in recursive_calls)
+    # Default overlap is 31 frames -> 300-frame clip splits into [0, 241) (241f) and [210, 300) (90f).
     assert chunk_checks[0]["valid_preflight"] is True and chunk_checks[0]["frame_count"] == 241
-    assert chunk_checks[1]["valid_preflight"] is True and chunk_checks[1]["frame_count"] == 60
+    assert chunk_checks[1]["valid_preflight"] is True and chunk_checks[1]["frame_count"] == 90
 
 
 def test_auto_chunk_normalize_fps_false_rejects_non_15fps_and_vfr(tmp_path):

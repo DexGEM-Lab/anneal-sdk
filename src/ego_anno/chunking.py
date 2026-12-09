@@ -1,7 +1,7 @@
 """Long-video (>16s / >241-frame) chunk planning, IMU window slicing, and trajectory stitching.
 
 Pure Python 3.8+ stdlib only (no numpy). Supports configurable overlap
-``1..31`` frames (default ``1``) while guaranteeing every emitted chunk meets
+``1..31`` frames (default ``31``) while guaranteeing every emitted chunk meets
 the server admission window ``31..241`` frames at 15 fps CFR.
 """
 from __future__ import annotations
@@ -19,7 +19,7 @@ from .transport import ClientError
 
 DEFAULT_MIN_FRAMES = 31
 DEFAULT_MAX_FRAMES = 241
-DEFAULT_OVERLAP_FRAMES = 1
+DEFAULT_OVERLAP_FRAMES = 31
 MIN_OVERLAP_FRAMES = 1
 MAX_OVERLAP_FRAMES = 31
 DEFAULT_IMU_PAD_SECONDS = 0.150

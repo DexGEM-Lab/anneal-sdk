@@ -122,7 +122,8 @@ class EgoAnnoClient:
         validated locally before leasing and uploaded as an opaque multipart part.
         When ``strict_meta=True``, metadata warnings are promoted to errors.
         When ``auto_chunk=True``, clips longer than 241 frames are split into
-        overlapping 31..241-frame windows with ``chunk_overlap_frames`` (1..31).
+        overlapping 31..241-frame windows with ``chunk_overlap_frames`` (1..31,
+        default 31).
         """
         if input_mode not in ("stereo", "mono"):
             raise ClientError("input_mode must be stereo or mono")
