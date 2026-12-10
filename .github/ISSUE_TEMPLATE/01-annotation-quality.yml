@@ -1,0 +1,49 @@
+name: Annotation & Model Quality Feedback / 标注效果与模型问题反馈
+description: Report hand/camera tracking jitter, 3D pose accuracy, or semantic annotation issues on a job. / 反馈任务的手部与相机轨迹、3D 位姿精度或语义标注效果问题。
+title: "[Model] "
+labels: ["triage", "area:model"]
+body:
+  - type: input
+    id: job_id
+    attributes:
+      label: Job ID / 任务 ID
+      description: Paste the job ID from the console or CLI output (if available). / 请填写控制台或 CLI 返回的任务 ID（如有）。
+      placeholder: e.g. dlc-xxxxxxxx...
+    validations:
+      required: false
+
+  - type: dropdown
+    id: input_mode
+    attributes:
+      label: Input Mode / 输入模式
+      options:
+        - Mono (single view) / 单目
+        - Stereo (left + right + calibration) / 双目
+        - Mono + Head IMU / 单目 + 头部 IMU
+        - Stereo + Head IMU / 双目 + 头部 IMU
+        - Other / 其他
+    validations:
+      required: true
+
+  - type: input
+    id: duration
+    attributes:
+      label: Video duration & submission method / 视频时长与提交方式
+      placeholder: e.g. 12s via Web / 3 min via CLI --auto-chunk
+    validations:
+      required: false
+
+  - type: textarea
+    id: summary
+    attributes:
+      label: Observed issue / 异常现象描述
+      description: Describe the tracking, pose, or semantic annotation issue and relevant timestamps. / 请描述轨迹、位姿或语义标注的异常现象及对应时间点。
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected behavior / 期望效果
+    validations:
+      required: false
