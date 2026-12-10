@@ -1,0 +1,5 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Anneal Documentation & Quickstart / 官网文档与快速开始
+    url: https://anneal.dex-gem.com/docs
+    about: Check input specs, CLI usage, and output JSON docs before opening an issue. / 查看输入规格、CLI 用法与输出格式文档。
