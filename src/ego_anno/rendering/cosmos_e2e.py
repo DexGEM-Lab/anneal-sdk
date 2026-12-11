@@ -359,7 +359,23 @@ class CosmosHandHeadWindowDocument:
 
         intrinsic, source_size = cls._resolve_camera(document, camera)
 
-        poses = decode156.integrate_camera9(actions[:, decode156.CAMERA9])
+        poses = None
+        head_pose = document.get("head_pose")
+        if isinstance(head_pose, dict) and head_pose.get("c2w") is not None:
+            candidate = np.asarray(head_pose["c2w"], dtype=np.float64)
+            if (
+                candidate.shape == (num_frames, 4, 4)
+                and np.isfinite(candidate).all()
+                and np.allclose(candidate[:, 3], [0, 0, 0, 1], rtol=0, atol=1e-9)
+            ):
+                cand_rot = candidate[:, :3, :3]
+                if (
+                    np.allclose(cand_rot @ cand_rot.transpose(0, 2, 1), np.eye(3), rtol=0, atol=1e-3)
+                    and np.allclose(np.linalg.det(cand_rot), 1.0, rtol=0, atol=1e-3)
+                ):
+                    poses = candidate
+        if poses is None:
+            poses = decode156.integrate_camera9(actions[:, decode156.CAMERA9])
         joints_camera = decode156.decode_hands(actions)  # (count, 2, 21, 3) in SIDE_ORDER=("right", "left")
         rotations = poses[:, :3, :3]
 

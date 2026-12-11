@@ -1,4 +1,4 @@
-"""Command-line interface for ego-anno."""
+"""Command-line interface for Anneal."""
 import argparse
 import getpass
 import http.client
@@ -31,7 +31,7 @@ def main(argv=None):
             _ping()
             return 0
         parser = argparse.ArgumentParser(
-            prog="ego-anno", description="Submit stereo or mono E2E AR+DM annotations and retrieve results.")
+            prog="anneal", description="Submit stereo or mono E2E AR+DM annotations and retrieve results.")
         parser.add_argument("-V", "--version", action="version", version="%(prog)s {}".format(__version__))
         parser.add_argument("--url", default=SERVICE_URL, help="HTTPS service origin (system CA verified)")
         parser.add_argument("--ca", help="explicit service CA file, e.g. for an IP/test endpoint; COS always uses system CAs")
@@ -48,7 +48,7 @@ def main(argv=None):
         sub.add_argument("--strict-meta", action="store_true",
                          help="enforce strict local metadata preflight and treat metadata warnings as errors")
         sub.add_argument("--auto-chunk", action="store_true",
-                         help="automatically split >16s (>241-frame) videos into overlapping 31..241-frame chunks")
+                         help="automatically split >16s (>241-frame) videos into overlapping 31..241-frame chunks (61..241 frames when --imu is attached)")
         sub.add_argument(
             "--chunk-overlap-frames",
             type=int,
@@ -82,19 +82,13 @@ def main(argv=None):
         native.add_argument("--after", default="", help="cursor returned by the previous page")
         artifact = commands.add_parser("download-artifact", help="download a listed native artifact with byte/SHA256 verification")
         artifact.add_argument("job_id", help="annotation job UUID (or legacy upload UUID)")
-        artifact.add_argument("name", help="artifact alias (e.g. dm-native-result.json, ar-wgo.json) or path (dm/native-result.json)")
+        artifact.add_argument("name", help="artifact alias (e.g. dm-native-result.json, ar-wgo.json, ar-activities.json) or path (dm/native-result.json)")
         artifact.add_argument("-o", required=True)
         upload = commands.add_parser("upload-status", help="query an existing upload task without resubmission")
         upload.add_argument("upload_id")
         finalize = commands.add_parser("finalize", help="replay finalization only after an interrupted response")
         finalize.add_argument("upload_id")
         finalize.add_argument("--sha256", required=True, help="original multipart object SHA256")
-        server_render = commands.add_parser("request-render", help="render an existing job on the server; no annotation resubmission")
-        server_render.add_argument("job_id")
-        rendered_download = commands.add_parser("download-rendered", help="download the current server-rendered MP4")
-        rendered_download.add_argument("job_id")
-        rendered_download.add_argument("-o", default="annotation.mp4")
-        rendered_download.add_argument("--render-identity", help="pin the labeled render identity returned by request-render")
         render = commands.add_parser("render", help="render a downloaded result offline")
         render.add_argument("--result", required=True, help="downloaded result JSON (DAG or Cosmos e2e)")
         render.add_argument("--inputs", help="directory created by submit --save-inputs (e2e bundle)")
@@ -110,10 +104,12 @@ def main(argv=None):
         render.add_argument("-o", "--output", required=True, help="output H.264 MP4")
         render.add_argument("--labels",
                             help="AR labels: raw ar-wgo.json segment array or ego-anno-ar-labels/v1 sidecar")
+        render.add_argument("--activities",
+                            help="optional AR activities JSON (anneal.ar.activities.v1); auto-discovered from sibling ar-activities.json when omitted")
         render.add_argument("--width", type=int)
         render.add_argument("--height", type=int)
         if any(arg == "--api-key" or arg.startswith("--api-key=") for arg in arguments):
-            parser.error("API keys are accepted only from EGO_ANNO_API_KEY or the hidden prompt, not command-line arguments")
+            parser.error("API keys are accepted only from ANNEAL_API_KEY (or legacy EGO_ANNO_API_KEY) or the hidden prompt, not command-line arguments")
         args = parser.parse_args(arguments)
         if args.command == "submit" and args.input_mode == "stereo" and not (args.right and args.calibration):
             parser.error("stereo requires both --right and --calibration")
@@ -141,17 +137,23 @@ def main(argv=None):
                 for name in ("camera", "fps", "world_up"):
                     if getattr(args, name) is not None:
                         parser.error("--{} applies only to the --video form".format(name.replace("_", "-")))
+                render_kwargs = dict(mano_dir=args.mano_dir, layout=args.layout, labels=args.labels)
+                if args.activities is not None:
+                    render_kwargs["activities"] = args.activities
                 output = render_result(args.result, args.inputs, args.output,
-                                       args.width, args.height, mano_dir=args.mano_dir, layout=args.layout,
-                                       labels=args.labels)
+                                       args.width, args.height, **render_kwargs)
             else:
-                output = render_video_result(args.result, args.video, args.output,
-                                             width=args.width, height=args.height,
-                                             camera=args.camera, fps=args.fps, mano_dir=args.mano_dir,
-                                             world_up=args.world_up, layout=args.layout, labels=args.labels)
+                render_kwargs = dict(
+                    width=args.width, height=args.height,
+                    camera=args.camera, fps=args.fps, mano_dir=args.mano_dir,
+                    world_up=args.world_up, layout=args.layout, labels=args.labels,
+                )
+                if args.activities is not None:
+                    render_kwargs["activities"] = args.activities
+                output = render_video_result(args.result, args.video, args.output, **render_kwargs)
             print("Rendered {}".format(output))
             return 0
-        key = os.environ.get("EGO_ANNO_API_KEY") or getpass.getpass("API key: ")
+        key = os.environ.get("ANNEAL_API_KEY") or os.environ.get("EGO_ANNO_API_KEY") or getpass.getpass("API key: ")
         client = EgoAnnoClient(key, service_url=args.url, ca_file=args.ca)
         if args.command == "submit":
             stereo = {"right": args.right, "calibration": args.calibration} if args.input_mode == "stereo" else {}
@@ -184,10 +186,6 @@ def main(argv=None):
             print(json.dumps(client.upload_status(args.upload_id), indent=2))
         elif args.command == "finalize":
             print(json.dumps(client.finalize_upload(args.upload_id, args.sha256), indent=2))
-        elif args.command == "request-render":
-            print(json.dumps(client.request_render(args.job_id), indent=2))
-        elif args.command == "download-rendered":
-            client.download_rendered(args.job_id, args.o, render_identity=args.render_identity)
         else:
             if args.download_all:
                 client.download_all(args.job_id, args.o or ".")

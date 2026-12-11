@@ -1045,3 +1045,166 @@ def test_sdk_meta_and_imu_reject_huge_int_without_overflow_error() -> None:
     with pytest.raises(ImuValidationError) as exc_npz:
         validate_imu_npz(raw_huge)
     assert exc_npz.value.code == "invalid_imu"
+
+
+def test_plan_video_chunks_imu_tail_right_alignment_and_compat():
+    assert chunking.IMU_MIN_CHUNK_FRAMES == 61
+    assert chunking.IMU_MIN_CHUNK_SECONDS == 4.0
+    assert ego_anno.IMU_MIN_CHUNK_FRAMES == 61
+    assert ego_anno.IMU_MIN_CHUNK_SECONDS == 4.0
+
+    # 1. Real 45.0s (675 frames @ 15fps) stereo+IMU acceptance test regression:
+    #    Without IMU: [0, 241), [210, 451), [420, 661), [630, 675) (45f / 3.0s tail)
+    #    With IMU:    [0, 241), [210, 451), [420, 661), [614, 675) (61f / 4.0s tail, overlap=47 >= 31)
+    wins_675_no_imu = plan_video_chunks(675, max_frames=241, overlap_frames=31, has_imu=False)
+    assert [(w.start_frame, w.end_frame, w.frame_count, w.overlap_with_prev) for w in wins_675_no_imu] == [
+        (0, 241, 241, 0),
+        (210, 451, 241, 31),
+        (420, 661, 241, 31),
+        (630, 675, 45, 31),
+    ]
+    assert plan_video_chunks(675, max_frames=241, overlap_frames=31) == wins_675_no_imu
+
+    wins_675_imu = plan_video_chunks(675, max_frames=241, overlap_frames=31, has_imu=True)
+    assert [(w.start_frame, w.end_frame, w.frame_count, w.overlap_with_prev) for w in wins_675_imu] == [
+        (0, 241, 241, 0),
+        (210, 451, 241, 31),
+        (420, 661, 241, 31),
+        (614, 675, 61, 47),
+    ]
+    stitched_675 = stitch_chunk_frame_series(
+        [
+            ChunkResult(window=w, frames=[[float(i)] for i in range(w.start_frame, w.end_frame)])
+            for w in wins_675_imu
+        ]
+    )
+    assert stitched_675["total_frames"] == 675
+    assert len(stitched_675["frames"]) == 675
+    assert stitched_675["overlaps"] == [31, 31, 47]
+    assert stitched_675["frames"][-1][0] == pytest.approx(674.0)
+
+    # 2. 250 frames: without IMU tail is [210, 250) (40f); with IMU tail right-aligns to [189, 250) (61f)
+    wins_250_no_imu = plan_video_chunks(250, overlap_frames=31, has_imu=False)
+    assert [(w.start_frame, w.end_frame, w.frame_count, w.overlap_with_prev) for w in wins_250_no_imu] == [
+        (0, 241, 241, 0),
+        (210, 250, 40, 31),
+    ]
+    wins_250_imu = plan_video_chunks(250, overlap_frames=31, has_imu=True)
+    assert [(w.start_frame, w.end_frame, w.frame_count, w.overlap_with_prev) for w in wins_250_imu] == [
+        (0, 241, 241, 0),
+        (189, 250, 61, 52),
+    ]
+    wins_250_imu_ov1 = plan_video_chunks(250, overlap_frames=1, has_imu=True)
+    assert [(w.start_frame, w.end_frame, w.frame_count, w.overlap_with_prev) for w in wins_250_imu_ov1] == [
+        (0, 241, 241, 0),
+        (189, 250, 61, 52),
+    ]
+
+    # 3. 61-frame boundary & < 61 frames single-chunk passthrough (no crash; server handles 422)
+    assert plan_video_chunks(61, has_imu=True) == [
+        ChunkWindow(index=0, start_frame=0, end_frame=61, overlap_with_prev=0)
+    ]
+    assert plan_video_chunks(60, has_imu=True) == [
+        ChunkWindow(index=0, start_frame=0, end_frame=60, overlap_with_prev=0)
+    ]
+    assert plan_video_chunks(45, has_imu=True) == [
+        ChunkWindow(index=0, start_frame=0, end_frame=45, overlap_with_prev=0)
+    ]
+    assert plan_video_chunks(31, has_imu=True) == [
+        ChunkWindow(index=0, start_frame=0, end_frame=31, overlap_with_prev=0)
+    ]
+    with pytest.raises(ChunkingError):
+        plan_video_chunks(30, has_imu=True)
+
+    # 4. Invalid has_imu type or max_frames < 61 with has_imu=True rejected
+    with pytest.raises(ChunkingError):
+        plan_video_chunks(300, has_imu="yes")  # type: ignore[arg-type]
+    with pytest.raises(ChunkingError):
+        plan_video_chunks(300, max_frames=60, has_imu=True)
+
+    # 5. Universal invariant sweep for has_imu=True across lengths and overlaps
+    for total in (242, 250, 270, 451, 452, 481, 485, 661, 675, 700, 1000):
+        for overlap in (1, 5, 15, 31):
+            wins = plan_video_chunks(total, overlap_frames=overlap, has_imu=True)
+            assert wins[0].start_frame == 0
+            assert wins[-1].end_frame == total
+            for w in wins:
+                assert 61 <= w.frame_count <= 241
+            for prev, curr in zip(wins, wins[1:]):
+                assert curr.start_frame > prev.start_frame
+                assert prev.end_frame - curr.start_frame >= overlap
+                assert curr.overlap_with_prev == prev.end_frame - curr.start_frame
+
+
+def test_auto_chunk_675f_imu_right_aligns_tail_and_preserves_4s_imu_coverage(tmp_path):
+    left = tmp_path / "left_45s.mp4"
+    left.write_bytes(b"fake-left-45s")
+    imu_path = tmp_path / "imu_675f.npz"
+    imu_path.write_bytes(_synthetic_npz(rate_hz=200.0, t_start=0.0, num_frames=675))
+
+    info_15fps_45s = media.StreamInfo(
+        path=left,
+        width=640,
+        height=480,
+        avg_fps=15.0,
+        r_fps=15.0,
+        effective_fps=15.0,
+        duration_sec=45.0,
+        nb_frames=675,
+        size_bytes=13,
+    )
+
+    api = EgoAnnoClient(WEB_KEY)
+    real_submit = EgoAnnoClient.submit_e2e
+
+    def run_case(*, with_imu: bool):
+        sliced_windows = []
+        imu_spans = []
+
+        def fake_slice(_ffmpeg, _src, dst, *, start_frame, frame_count, fps=15):
+            sliced_windows.append((start_frame, start_frame + frame_count, frame_count))
+            dst.write_bytes(f"chunk-{start_frame}-{frame_count}".encode("utf-8"))
+
+        def spy_submit(self, *args, **kwargs):
+            if kwargs.get("auto_chunk") is False:
+                if kwargs.get("imu") is not None:
+                    summary = validate_imu_npz(Path(kwargs["imu"]).read_bytes())
+                    imu_spans.append((summary["video_frames"], summary["t_end"] - summary["t_start"]))
+                return f"00000000-0000-4000-8000-00000000000{len(sliced_windows)}"
+            return real_submit(self, *args, **kwargs)
+
+        with (
+            mock.patch.object(client_mod, "find_ffmpeg_tools", return_value=("/bin/ffmpeg", "/bin/ffprobe")),
+            mock.patch.object(client_mod, "probe_stream", return_value=info_15fps_45s),
+            mock.patch.object(client_mod, "slice_video_chunk_ffmpeg", side_effect=fake_slice),
+            mock.patch.object(EgoAnnoClient, "submit_e2e", autospec=True, side_effect=spy_submit),
+        ):
+            jids = api.submit_mono(
+                left,
+                intrinsics=_valid_mono_intrinsics(),
+                imu=imu_path if with_imu else None,
+                normalize_fps=False,
+                auto_chunk=True,
+            )
+        return jids, sliced_windows, imu_spans
+
+    jids_imu, wins_imu, spans_imu = run_case(with_imu=True)
+    assert len(jids_imu) == 4
+    assert wins_imu == [
+        (0, 241, 241),
+        (210, 451, 241),
+        (420, 661, 241),
+        (614, 675, 61),
+    ]
+    assert [frames for frames, _ in spans_imu] == [241, 241, 241, 61]
+    assert all(span >= 4.0 - 1e-6 for _, span in spans_imu)
+
+    jids_no_imu, wins_no_imu, spans_no_imu = run_case(with_imu=False)
+    assert len(jids_no_imu) == 4
+    assert wins_no_imu == [
+        (0, 241, 241),
+        (210, 451, 241),
+        (420, 661, 241),
+        (630, 675, 45),
+    ]
+    assert spans_no_imu == []

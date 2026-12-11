@@ -22,6 +22,8 @@ DEFAULT_MAX_FRAMES = 241
 DEFAULT_OVERLAP_FRAMES = 31
 MIN_OVERLAP_FRAMES = 1
 MAX_OVERLAP_FRAMES = 31
+IMU_MIN_CHUNK_SECONDS = 4.0
+IMU_MIN_CHUNK_FRAMES = 61  # >= 4.0s at 15 fps (60 intervals + 1 frame)
 DEFAULT_IMU_PAD_SECONDS = 0.150
 DEFAULT_FRAME_JITTER_TOL_SECONDS = 0.015
 _SLICE_EPS = 1e-9
@@ -59,16 +61,23 @@ def plan_video_chunks(
     max_frames: int = DEFAULT_MAX_FRAMES,
     min_frames: int = DEFAULT_MIN_FRAMES,
     overlap_frames: int = DEFAULT_OVERLAP_FRAMES,
+    has_imu: bool = False,
 ) -> List[ChunkWindow]:
     """Partition ``total_frames`` into overlapping windows within ``[min_frames, max_frames]``.
 
     Rules:
     - ``1 <= overlap_frames <= 31`` and ``31 <= min_frames <= max_frames <= 241``.
-    - For ``total_frames <= max_frames``: single chunk ``[0, total_frames)``.
-    - For ``total_frames > max_frames``: step ``max_frames - overlap_frames``; if
-      the final tail chunk would have ``< min_frames`` frames, shift its
-      ``start_frame`` back to ``total_frames - min_frames`` so every chunk
-      strictly satisfies ``min_frames <= frame_count <= max_frames`` and
+    - For ``total_frames <= max_frames``: single chunk ``[0, total_frames)``
+      (including ``31 <= total_frames < 61`` with ``has_imu=True`` so single-window
+      submissions pass through cleanly without crashing and receive a clear server
+      ``422 imu_coverage_insufficient`` if IMU fusion requires ``>= 4.0s``).
+    - For ``total_frames > max_frames``: step ``max_frames - overlap_frames``; let
+      ``effective_min_frames = max(min_frames, IMU_MIN_CHUNK_FRAMES)`` when
+      ``has_imu=True`` (ensuring ``>= 61`` frames / ``>= 4.0s`` at 15 fps for IMU
+      fusion calibration), else ``min_frames``. If the final tail chunk would have
+      ``< effective_min_frames`` frames, right-align its ``start_frame`` to
+      ``max(0, total_frames - effective_min_frames)`` so every chunk strictly
+      satisfies ``effective_min_frames <= frame_count <= max_frames`` and
       consecutive chunks overlap by at least ``overlap_frames`` frames.
     """
     if isinstance(total_frames, bool) or not isinstance(total_frames, int):
@@ -79,6 +88,8 @@ def plan_video_chunks(
         raise ChunkingError("max_frames must be an integer")
     if isinstance(overlap_frames, bool) or not isinstance(overlap_frames, int):
         raise ChunkingError("overlap_frames must be an integer")
+    if not isinstance(has_imu, bool):
+        raise ChunkingError("has_imu must be a boolean")
 
     if not (MIN_OVERLAP_FRAMES <= overlap_frames <= MAX_OVERLAP_FRAMES):
         raise ChunkingError(
@@ -89,6 +100,10 @@ def plan_video_chunks(
         raise ChunkingError(
             f"window bounds must satisfy {DEFAULT_MIN_FRAMES} <= min_frames ({min_frames}) "
             f"<= max_frames ({max_frames}) <= {DEFAULT_MAX_FRAMES}"
+        )
+    if has_imu and max_frames < IMU_MIN_CHUNK_FRAMES:
+        raise ChunkingError(
+            f"max_frames ({max_frames}) must be >= {IMU_MIN_CHUNK_FRAMES} when has_imu=True"
         )
     if overlap_frames >= max_frames:
         raise ChunkingError(
@@ -102,14 +117,15 @@ def plan_video_chunks(
     if total_frames <= max_frames:
         return [ChunkWindow(index=0, start_frame=0, end_frame=total_frames, overlap_with_prev=0)]
 
+    effective_min_frames = max(min_frames, IMU_MIN_CHUNK_FRAMES) if has_imu else min_frames
     step = max_frames - overlap_frames
     windows: List[ChunkWindow] = []
     start = 0
     idx = 0
     while start < total_frames:
         end = min(start + max_frames, total_frames)
-        if end == total_frames and (end - start) < min_frames:
-            start = total_frames - min_frames
+        if end == total_frames and (end - start) < effective_min_frames:
+            start = max(0, total_frames - effective_min_frames)
         overlap_prev = 0 if not windows else (windows[-1].end_frame - start)
         windows.append(
             ChunkWindow(

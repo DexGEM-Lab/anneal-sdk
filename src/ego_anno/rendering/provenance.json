@@ -2,27 +2,27 @@
   "schema": "ego-anno-renderer-provenance/v1",
   "source_repository": "DexGEM-Lab/ego-compute",
   "source_commit": "2ba840be88c383a0c2b69903853f6b990dc51785",
-  "snapshot_policy": "The overlay and Cosmos converter derive from source snapshots; local changes add cosmos-e2e-result/v2 dispatch, cosmos-handhead-window/v1 native decoding (decode156.py), three-pane layout and AR labels (ego-anno-ar-labels/v1 sidecar and raw ar-wgo.json arrays). body_pane.py originates in this client. Version 0.6.2 removed anthropometric body inference; the static pane draws only supplied camera/hand geometry and an explicit body-unavailable notice. Version 0.6.3 batches mesh shading, avoids unused opaque canvas copies, reuses the static follow background and draws calibration notices after cropping. Version 0.7.0 adds pure-NumPy decode156.py (SVD wrists + Gram-Schmidt camera9 SE(3) chaining), CosmosHandHeadWindowDocument auto-intrinsics extraction, and raw ar-wgo.json label rendering. Version 0.8.0 adds timestamp-aligned arbitrary-FPS local rendering (--video) onto 15Hz Cosmos results while keeping strict 1:1 15fps validation for saved --inputs bundles. Version 0.9.0 adds pure-stdlib head IMU validation and upload (wsyz-imu-npz/v1 primary and anneal-imu/v1), client-side metadata preflight warnings/strict mode (--strict-meta), /capabilities discovery, and automatic >16s (>241-frame) multi-window chunking (--auto-chunk, --chunk-overlap-frames 1..31) with trajectory stitching. Version 0.9.1 updates the default long-video chunk overlap from 1 to 31 frames (matching /capabilities default_overlap_frames=31 while preserving the 1..31 configurable range). labels.py originates in this client and defines the sidecar contract and render identity, including recipe version 3 for the unclipped-notice pixel recipe. Published 0.6.2/recipe-2 artifacts remain immutable. The serving worker imports this SDK; offline surface parity requires the same licensed external asset bytes and rendering inputs/dependencies. No runtime checkout, weights, fonts, videos or other model assets are included or required for skeleton rendering.",
+  "snapshot_policy": "The overlay and Cosmos converter derive from source snapshots; local changes add cosmos-e2e-result/v2 dispatch, cosmos-handhead-window/v1 native decoding (decode156.py), three-pane layout and AR labels (ego-anno-ar-labels/v1 sidecar and raw ar-wgo.json arrays). body_pane.py originates in this client. Version 0.6.2 removed anthropometric body inference; the static pane draws only supplied camera/hand geometry and an explicit body-unavailable notice. Version 0.6.3 batches mesh shading, avoids unused opaque canvas copies, reuses the static follow background and draws calibration notices after cropping. Version 0.7.0 adds pure-NumPy decode156.py (SVD wrists + Gram-Schmidt camera9 SE(3) chaining), CosmosHandHeadWindowDocument auto-intrinsics extraction, and raw ar-wgo.json label rendering. Version 0.8.0 adds timestamp-aligned arbitrary-FPS local rendering (--video) onto 15Hz Cosmos results while keeping strict 1:1 15fps validation for saved --inputs bundles. Version 0.9.0 adds pure-stdlib head IMU validation and upload (wsyz-imu-npz/v1 primary and anneal-imu/v1), client-side metadata preflight warnings/strict mode (--strict-meta), /capabilities discovery, and automatic >16s (>241-frame) multi-window chunking (--auto-chunk, --chunk-overlap-frames 1..31) with trajectory stitching. Version 0.9.1 updates the default long-video chunk overlap from 1 to 31 frames (matching /capabilities default_overlap_frames=31 while preserving the 1..31 configurable range). Version 0.9.2 aligns the offline three-pane renderer with the website Gallery visual style (MANO surface + 21-joint skeleton overlay, unified Z-depth 3D trajectory and upper-body pane, 3-track segmented Activity/Left/Right timeline with L/R carry-over resolution, and optional ar-activities.json support) and right-aligns IMU-attached long-video tail chunks to >= 61 frames (>= 4.0 s at 15 fps). labels.py originates in this client and defines the sidecar contract and render identity, including recipe version 3 for the unclipped-notice pixel recipe. Published 0.6.2/recipe-2 artifacts remain immutable. The serving worker imports this SDK; offline surface parity requires the same licensed external asset bytes and rendering inputs/dependencies. No runtime checkout, weights, fonts, videos or other model assets are included or required for skeleton rendering.",
   "files": [
     {
       "source_path": "clusters/py312/render/src/render_pack/render_ego_json_overlay.py",
       "vendored_path": "render_ego_json_overlay.py",
-      "sha256": "483a7a15b53e6578ed73238e75e22cd43d74ca9f6c1f7b30b143a6be2f54773b"
+      "sha256": "c08b6f7a5c7f49eeac84f0a9c0ddc0c0358bea75c5e67b016300001fafa44960"
     },
     {
       "source_path": "clusters/py312/render/src/render_pack/cosmos_e2e.py",
       "vendored_path": "cosmos_e2e.py",
-      "sha256": "48bbc6eda8e4766b080ca934f63affa8a652bb4e2e6be4dff9298b5239aca20f"
+      "sha256": "c29b0775c9f6bf0981fe4cfc0f1c3029c1cf71dc8458ce2e733ab70f0e35f0d3"
     },
     {
-      "source_path": "originates in this client (measured camera/hand inspection pane)",
+      "source_path": "originates in this client (Gallery-aligned 3D upper-body and hand inspection pane)",
       "vendored_path": "body_pane.py",
-      "sha256": "51705db61f18a6a5d8059246ec2c7e28ee7d3a685559c14ad30bddeb287403bc"
+      "sha256": "31f18f6426a7d09e248e83cc724321bfd22dc94e1a13ceecdf8196d0f3ee6f47"
     },
     {
       "source_path": "originates in this client (AR label contract module)",
       "vendored_path": "labels.py",
-      "sha256": "d0fc6edbc7aa42f29bdf247ff10697249c542ef6108118f65d1052b6e50d11fa"
+      "sha256": "58bab85b4d9ff5c853a6d58ab246b08bda3080d9a82abe06ff7eea5f6e327814"
     },
     {
       "source_path": "originates in this client (pure-NumPy handhead156 decoder)",

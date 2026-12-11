@@ -25,8 +25,11 @@ when the AR runtime identity is not verified.
 import hashlib
 import json
 import math
+from pathlib import Path
+import re
 
 SCHEMA = "ego-anno-ar-labels/v1"
+ACTIVITIES_SCHEMA = "anneal.ar.activities.v1"
 CLOCK = "clip_local_seconds"
 SEGMENT_KEYS = ("start_sec", "end_sec", "subtask")
 TIMEBASE = {"clock": "uploaded_video_seconds", "origin": "first_frame_pts", "half_open": True}
@@ -211,3 +214,205 @@ def render_identity(job_id, dm_result_sha256, labeling_sha256, sidecar):
 def active(segments, time_seconds):
     """Subtask texts whose half-open interval contains the presentation time."""
     return [text for start, end, text in segments if start <= time_seconds < end]
+
+
+_LR_SEGMENT_RE = re.compile(r"^L:\s*(.+?)(?:,\s*|\s+\|\s+|\s*;\s*)R:\s*(.+)$")
+_L_ONLY_SEGMENT_RE = re.compile(r"^L:\s*(.+)$")
+_R_ONLY_SEGMENT_RE = re.compile(r"^R:\s*(.+)$")
+
+
+def _parse_lr_text(text):
+    """Split ``L: ..., R: ...`` notation into ``(left_text, right_text)``, or ``(None, None)``."""
+    stripped = str(text or "").strip()
+    match = _LR_SEGMENT_RE.match(stripped)
+    if match:
+        return match.group(1).strip(), match.group(2).strip()
+    match = _L_ONLY_SEGMENT_RE.match(stripped)
+    if match:
+        return match.group(1).strip(), None
+    match = _R_ONLY_SEGMENT_RE.match(stripped)
+    if match:
+        return None, match.group(1).strip()
+    return None, None
+
+
+def _append_merged_segment(track, start, end, text, gap_tol=1e-3):
+    """Append ``(start, end, text)`` to ``track``, merging adjacent identical segments."""
+    start_f, end_f = float(start), float(end)
+    if track and track[-1][2] == text and abs(track[-1][1] - start_f) <= gap_tol:
+        prev_start, prev_end, prev_text = track[-1]
+        track[-1] = (prev_start, max(prev_end, end_f), prev_text)
+    else:
+        track.append((start_f, end_f, text))
+
+
+def parse_bilateral_tracks(segments):
+    """Split bilateral ``L:`` / ``R:`` segments into tracks with ``=`` carry-over resolved.
+
+    Resolves ``L: =`` and ``R: =`` to the most recent non-``=`` action seen on
+    that hand and merges adjacent identical intervals on each hand track.
+    Legacy free-form segments without ``L:`` / ``R:`` prefixes fall back to the
+    single ``subtask`` track unchanged.
+    """
+    if not segments:
+        return {
+            "is_bilateral": False,
+            "left": [],
+            "right": [],
+            "subtask": [],
+            "resolved": [],
+        }
+
+    left_track = []
+    right_track = []
+    subtask_track = []
+    resolved = []
+    last_left = None
+    last_right = None
+    has_bilateral = False
+
+    for start, end, text in segments:
+        left_raw, right_raw = _parse_lr_text(text)
+        if left_raw is None and right_raw is None:
+            _append_merged_segment(subtask_track, start, end, text)
+            resolved.append((float(start), float(end), text))
+            continue
+
+        has_bilateral = True
+        left_val = None
+        if left_raw is not None:
+            if left_raw == "=" and last_left is not None:
+                left_val = last_left
+            else:
+                left_val = left_raw
+                if left_raw != "=":
+                    last_left = left_raw
+            _append_merged_segment(left_track, start, end, left_val)
+
+        right_val = None
+        if right_raw is not None:
+            if right_raw == "=" and last_right is not None:
+                right_val = last_right
+            else:
+                right_val = right_raw
+                if right_raw != "=":
+                    last_right = right_raw
+            _append_merged_segment(right_track, start, end, right_val)
+
+        if left_val is not None and right_val is not None:
+            resolved_text = "L: {}, R: {}".format(left_val, right_val)
+        elif left_val is not None:
+            resolved_text = "L: {}".format(left_val)
+        else:
+            resolved_text = "R: {}".format(right_val)
+        resolved.append((float(start), float(end), resolved_text))
+
+    return {
+        "is_bilateral": has_bilateral,
+        "left": left_track,
+        "right": right_track,
+        "subtask": subtask_track,
+        "resolved": resolved,
+    }
+
+
+def validate_activities(document):
+    """Validate an ``anneal.ar.activities.v1`` document.
+
+    Returns a normalized sorted list of
+    ``(start_sec, end_sec, label, segment_start, segment_end)`` tuples.
+    An empty ``activities`` list is valid.
+    """
+    if not isinstance(document, dict):
+        raise ValueError("activities document must be a JSON object")
+    if document.get("schema") != ACTIVITIES_SCHEMA:
+        raise ValueError("activities schema must be {}".format(ACTIVITIES_SCHEMA))
+    raw_items = document.get("activities")
+    if not isinstance(raw_items, list):
+        raise ValueError("activities must be a list")
+    normalized = []
+    for index, item in enumerate(raw_items):
+        if not isinstance(item, dict):
+            raise ValueError("activities[{}] must be an object".format(index))
+        label = item.get("label")
+        if not isinstance(label, str) or not label.strip() or "\x00" in label:
+            raise ValueError("activities[{}].label must be non-blank text".format(index))
+        start = item.get("start_sec")
+        end = item.get("end_sec")
+        for field_name, value in (("start_sec", start), ("end_sec", end)):
+            if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+                raise ValueError("activities[{}].{} must be a finite number".format(index, field_name))
+        if not 0 <= start < end:
+            raise ValueError("activities[{}] must satisfy 0 <= start_sec < end_sec".format(index))
+        seg_start = item.get("segment_start")
+        seg_end = item.get("segment_end")
+        for field_name, value in (("segment_start", seg_start), ("segment_end", seg_end)):
+            if value is not None and (isinstance(value, bool) or not isinstance(value, int) or value < 0):
+                raise ValueError("activities[{}].{} must be a non-negative integer or null".format(index, field_name))
+        if seg_start is not None and seg_end is not None and seg_start > seg_end:
+            raise ValueError("activities[{}] must satisfy segment_start <= segment_end".format(index))
+        normalized.append((float(start), float(end), " ".join(label.split()), seg_start, seg_end))
+    normalized.sort(key=lambda entry: (entry[0], entry[1], entry[2]))
+    return normalized
+
+
+def load_activities(path):
+    """Read and validate an ``anneal.ar.activities.v1`` JSON file."""
+    activities_path = Path(path)
+    try:
+        raw_text = activities_path.read_text(encoding="utf-8")
+    except OSError as exc:
+        raise ValueError("cannot read activities file {}: {}".format(activities_path, exc)) from exc
+    try:
+        document = json.loads(raw_text)
+    except ValueError as exc:
+        raise ValueError("malformed activities JSON {}: {}".format(activities_path, exc)) from exc
+    return validate_activities(document)
+
+
+def discover_sibling_activities(labels_path):
+    """Return a valid sibling ``ar-activities.json`` or ``activities.json`` next to ``labels_path``."""
+    parent = Path(labels_path).parent
+    for filename in ("ar-activities.json", "activities.json"):
+        candidate = parent / filename
+        if not candidate.is_file():
+            continue
+        try:
+            load_activities(candidate)
+        except ValueError:
+            continue
+        return candidate
+    return None
+
+
+def active_activity(activities, time_seconds, active_segment_indices=None):
+    """Return the active activity label at ``time_seconds``, or ``None``.
+
+    Matches ``start_sec <= time_seconds < end_sec``. When multiple activities
+    overlap at a timestamp tie, disambiguates via ``active_segment_indices``
+    against ``[segment_start, segment_end]``. Also handles sub-millisecond
+    boundary ties when an active segment belongs to an activity.
+    """
+    if not activities:
+        return None
+    time_matches = [entry for entry in activities if entry[0] <= time_seconds < entry[1]]
+    if len(time_matches) == 1:
+        return time_matches[0][2]
+    if len(time_matches) > 1:
+        if active_segment_indices:
+            for entry in time_matches:
+                seg_start, seg_end = entry[3], entry[4]
+                if seg_start is not None and seg_end is not None:
+                    if any(seg_start <= idx <= seg_end for idx in active_segment_indices):
+                        return entry[2]
+        return time_matches[0][2]
+    if active_segment_indices:
+        for entry in activities:
+            seg_start, seg_end = entry[3], entry[4]
+            if seg_start is not None and seg_end is not None:
+                if (
+                    entry[0] - 1e-3 <= time_seconds <= entry[1] + 1e-3
+                    and any(seg_start <= idx <= seg_end for idx in active_segment_indices)
+                ):
+                    return entry[2]
+    return None

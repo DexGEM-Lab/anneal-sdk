@@ -1,36 +1,36 @@
 name: Platform, Website & SDK Bug / 平台、官网与 SDK 问题反馈
 description: Report upload failures, CLI/SDK errors, API issues, or website/3D viewer bugs. / 反馈上传失败、CLI/SDK 报错、API 接口或官网/3D 预览异常。
 title: "[Platform] "
-labels: ["triage", "area:platform", "type:bug"]
+labels:
+  - triage
+  - "area:platform"
+  - "type:bug"
 body:
   - type: dropdown
     id: surface
     attributes:
       label: Affected Surface / 问题所在入口
       options:
-        - Official CLI / Python SDK (ego-anno)
+        - Official CLI / Python SDK (anneal)
         - Website / Docs / 3D Preview
         - Web Upload / Anonymous /try
         - REST API / Billing
         - Other / 其他
     validations:
       required: true
-
   - type: input
     id: sdk_version
     attributes:
       label: SDK Version or Browser / 版本信息
-      placeholder: e.g. ego-anno v0.9.1 / Chrome 131
+      placeholder: "e.g. anneal v0.9.2 / Chrome 131"
     validations:
       required: false
-
   - type: input
     id: job_id
     attributes:
       label: Related Job ID (optional) / 关联任务 ID（可选）
     validations:
       required: false
-
   - type: textarea
     id: repro
     attributes:

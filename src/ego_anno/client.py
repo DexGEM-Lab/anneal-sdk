@@ -54,9 +54,13 @@ class EgoAnnoClient:
     to submit; inputs are never resampled, paired artificially, or truncated.
     """
     def __init__(self, api_key=None, service_url=SERVICE_URL, ca_file=None):
-        self.api_key = api_key if api_key is not None else os.environ.get("EGO_ANNO_API_KEY", "")
+        self.api_key = (
+            api_key
+            if api_key is not None
+            else (os.environ.get("ANNEAL_API_KEY") or os.environ.get("EGO_ANNO_API_KEY") or "")
+        )
         if not isinstance(self.api_key, str) or not self.api_key:
-            raise ClientError("API key is required (set EGO_ANNO_API_KEY or pass api_key)")
+            raise ClientError("API key is required (set ANNEAL_API_KEY or pass api_key)")
         if any(ord(char) < 33 or ord(char) > 126 for char in self.api_key):
             raise ClientError("API key contains an invalid character")
         service_address(service_url)
@@ -123,7 +127,9 @@ class EgoAnnoClient:
         When ``strict_meta=True``, metadata warnings are promoted to errors.
         When ``auto_chunk=True``, clips longer than 241 frames are split into
         overlapping 31..241-frame windows with ``chunk_overlap_frames`` (1..31,
-        default 31).
+        default 31); when ``imu`` is attached, tail windows are right-aligned to
+        at least 61 frames (>= 4.0s at 15 fps) so every chunk meets IMU fusion
+        calibration coverage.
         """
         if input_mode not in ("stereo", "mono"):
             raise ClientError("input_mode must be stereo or mono")
@@ -447,6 +453,7 @@ class EgoAnnoClient:
                 max_frames=DEFAULT_MAX_FRAMES,
                 min_frames=DEFAULT_MIN_FRAMES,
                 overlap_frames=overlap_frames,
+                has_imu=validated_imu is not None,
             )
             for win in windows:
                 chunk_left = tmp / f"chunk_{win.index:03d}_left.mp4"
@@ -670,17 +677,21 @@ class EgoAnnoClient:
                            native=True, expected_sha=sha256, expected_bytes=expected_bytes)
 
     def request_render(self, job_id):
-        """Request real rendering of an existing result; never annotation."""
+        """Deprecated: server-side rendering is retired; use browser preview or local ``anneal render``."""
         return self._json(job_path(job_id) + "/render", "POST", expected=(200, 202))
 
     def download_rendered(self, job_id, destination="annotation.mp4", render_identity=None):
+        """Deprecated: server-side rendering is retired; use browser preview or local ``anneal render``."""
         path = job_path(job_id) + "/rendered"
         if render_identity is not None:
             if not isinstance(render_identity, str) or not _SHA.fullmatch(render_identity):
                 raise ValueError("render_identity must be 64 lowercase hex characters")
             path += "?render_identity=" + render_identity
-        self._download(path, destination,
-                       pending_message="Server rendering is pending; check status and retry download-rendered when ready.")
+        self._download(
+            path,
+            destination,
+            pending_message="Server rendering is pending; server-side rendering is retired (use local `anneal render`).",
+        )
 
     def _download(self, path, destination, native=False, expected_sha=None, expected_bytes=None, pending_message=None):
         def attempt():

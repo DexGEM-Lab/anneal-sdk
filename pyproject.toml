@@ -4,8 +4,8 @@ build-backend = "hatchling.build"
 
 [project]
 name = "ego-anno-client"
-version = "0.9.1"
-description = "Python client and CLI for ego-anno annotation and optional offline visualization"
+version = "0.9.2"
+description = "Python client and CLI for Anneal annotation and optional offline visualization"
 readme = "README.md"
 requires-python = ">=3.8"
 license = { file = "LICENSE" }
@@ -35,6 +35,9 @@ Documentation = "https://anneal.dex-gem.com/api/v1/skill.md"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/ego_anno"]
+
+[tool.hatch.build.targets.sdist]
+exclude = ["/.github", "/issue_templates"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

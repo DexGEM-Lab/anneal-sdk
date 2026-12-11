@@ -108,11 +108,22 @@ def check_response(response, expected):
     except ClientError:
         code = "request_failed"
     # Disabled capability is a deployment decision, not transient congestion.
+    render_disabled_codes = (
+        "annotation_render_unavailable",
+        "render_disabled",
+        "server_rendering_disabled",
+    )
     permanent_admission = response.status == 503 and code in (
-        "annotation_disabled", "annotation_e2e_disabled")
+        "annotation_disabled",
+        "annotation_e2e_disabled",
+        *render_disabled_codes,
+    )
     retryable = response.status == 429 or 500 <= response.status <= 599
     cls = RetryableError if retryable and not permanent_admission else ClientError
-    raise cls("HTTP {}: {}".format(response.status, code), response.status, code)
+    message = "HTTP {}: {}".format(response.status, code)
+    if code in render_disabled_codes:
+        message += " (server-side rendering is retired; use browser preview or local `anneal render`)"
+    raise cls(message, response.status, code)
 
 
 def with_retries(operation):

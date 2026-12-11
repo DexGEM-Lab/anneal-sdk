@@ -205,9 +205,13 @@ import ego_anno.rendering
         self.assertEqual(completed.returncode, 0, completed.stderr)
 
     def test_subprocess_environment_omits_api_keys(self):
-        with mock.patch.dict(os.environ, {"EGO_ANNO_API_KEY": "secret", "OTHER_API_KEY": "other",
+        with mock.patch.dict(os.environ, {"ANNEAL_API_KEY": "anneal-secret",
+                                         "ANNEAL_API_HOST": "private-anneal",
+                                         "EGO_ANNO_API_KEY": "secret", "OTHER_API_KEY": "other",
                                          "EGO_ANNO_API_HOST": "private", "SAFE_TEST_VARIABLE": "keep"}):
             environment = rendering._subprocess_environment()
+        self.assertNotIn("ANNEAL_API_KEY", environment)
+        self.assertNotIn("ANNEAL_API_HOST", environment)
         self.assertNotIn("EGO_ANNO_API_KEY", environment)
         self.assertNotIn("OTHER_API_KEY", environment)
         self.assertNotIn("EGO_ANNO_API_HOST", environment)
@@ -392,8 +396,8 @@ def dag_document(count=3, width=640, height=480):
             "逐帧轨迹": frames, "字幕": []}
 
 
-# BGR values the renderer paints measured joints with: left green, right yellow.
-HAND_COLORS = ((76, 220, 92), (42, 205, 255))
+# BGR values the renderer paints measured joints with: Gallery left #38BDF8, right #F59E0B.
+HAND_COLORS = ((248, 189, 56), (11, 158, 245))
 
 
 @unittest.skipUnless(importlib.util.find_spec("numpy") is not None, "numpy (render extra) not installed")
@@ -631,16 +635,15 @@ class MeshRasterPerformanceTests(unittest.TestCase):
                     expected, actual = initial.copy(), initial.copy()
                     mesh, edge = expected.copy(), expected.copy()
                     ordered = faces[np.argsort(xyz[faces, 2].mean(axis=1))[::-1]]
-                    for face in ordered:
+                    shaded_batch = renderer._shade_mesh_triangles(xyz, ordered, color, y_up=True)
+                    for face, shaded_row in zip(ordered, shaded_batch):
                         triangle = np.rint(pixels[face]).astype(np.int32)
                         if abs(float(cv2.contourArea(triangle))) < 0.15:
                             continue
-                        normal = np.cross(xyz[face[1]] - xyz[face[0]], xyz[face[2]] - xyz[face[0]])
-                        shade = 0.58 + 0.42 * abs(normal[2]) / max(np.linalg.norm(normal), 1e-8)
-                        shaded = tuple(int(np.clip(channel * shade, 0, 255)) for channel in color)
+                        shaded = tuple(int(c) for c in shaded_row)
                         cv2.fillConvexPoly(mesh, triangle, shaded, cv2.LINE_AA)
                         if edges:
-                            cv2.polylines(edge, [triangle], True, (3, 3, 3), 1, cv2.LINE_AA)
+                            cv2.polylines(edge, [triangle], True, renderer.HALO_COLOR, 1, cv2.LINE_AA)
                     if alpha >= 0.999:
                         expected[:] = mesh
                     else:
@@ -917,32 +920,36 @@ class DagResultTests(unittest.TestCase):
             cam_verts, 640, 400)
         self.assertAlmostEqual(float(np.linalg.norm(view["forward"])), 1.0, places=9)
 
-    def test_spatial_scene_contains_small_camera_rgb_axes_and_full_trail(self):
+    def test_spatial_scene_contains_gallery_frustum_trail_and_hands(self):
         import numpy as np
         renderer = importlib.import_module("ego_anno.rendering.render_ego_json_overlay")
-        vertices, faces = renderer._build_cinema_camera()
-        self.assertGreater(len(vertices), 80)
-        self.assertGreater(len(faces), 100)
+        hull = renderer._camera_frustum_hull()
+        self.assertEqual(hull.shape, (9, 3))
+        self.assertEqual(len(renderer._FRUSTUM_EDGES), 12)
         pose = np.eye(4, dtype=float)
         pose[:3, 3] = [0.3, 0.0, 0.0]
-        world = (pose[:3, :3] @ vertices.T).T + pose[:3, 3]
-        np.testing.assert_allclose(world - vertices, np.tile([0.3, 0.0, 0.0], (len(vertices), 1)))
-        self.assertFalse(hasattr(renderer, "_camera_frustum_points"))
-        self.assertNotIn("_draw_frustum", renderer.__dict__)
+        world_hull = (pose[:3, :3] @ hull.T).T + pose[:3, 3]
+        np.testing.assert_allclose(world_hull - hull, np.tile([0.3, 0.0, 0.0], (len(hull), 1)))
         centers = np.asarray([[-0.8, 0, 0], [0.3, 0, 0], [1.2, 0, 0]], dtype=float)
-        hand = np.asarray(self.document["逐帧轨迹"][0]["帧1"]["手0"]["手部21点坐标"], dtype=float) + pose[:3, 3]
-        rendered = renderer._render_world((640, 400), pose, centers, 2, [hand, hand], [None, None], None,
+        left_hand = np.asarray(self.document["逐帧轨迹"][0]["帧1"]["手0"]["手部21点坐标"], dtype=float) + pose[:3, 3]
+        right_hand = np.asarray(self.document["逐帧轨迹"][0]["帧1"]["手1"]["手部21点坐标"], dtype=float) + pose[:3, 3]
+        rendered = renderer._render_world((640, 400), pose, centers, 2, [left_hand, right_hand], [None, None], None,
                                           [np.full(10, np.nan), np.full(10, np.nan)],
                                           np.asarray(self.document["Metadata"]["相机内参"], dtype=float), (640, 480))
         self.assertEqual(rendered.shape, (400, 640, 3))
-        # Axis arrows + blue full-trail pixels are painted. The view is now a
-        # three-quarter rear view, so all three camera axes are visible rather
-        # than one foreshortening to a dot as in the old strict profile.
-        self.assertGreater(int(((rendered[:, :, 1] > 120) & (rendered[:, :, 1] > rendered[:, :, 2] * 1.5)).sum()), 20)
-        self.assertGreater(int(((rendered[:, :, 0] > 80) & (rendered[:, :, 0] > rendered[:, :, 2] * 1.3) & (rendered[:, :, 0] > rendered[:, :, 1] * 1.3)).sum()), 20)
-        self.assertGreater(int(((rendered[:, :, 2] > 150) & (rendered[:, :, 2] > rendered[:, :, 0] * 1.8) & (rendered[:, :, 2] > rendered[:, :, 1] * 1.8)).sum()), 20)
-        # The camera body is intentionally near-black, not the old red prop.
-        self.assertGreater(int(((rendered[:, :, 0] < 45) & (rendered[:, :, 1] < 45) & (rendered[:, :, 2] < 45)).sum()), 20)
+        # Gallery dark slate-blue background (#141F32: blue > green > red).
+        self.assertGreater(float(rendered[:, :, 0].mean()), float(rendered[:, :, 1].mean()))
+        self.assertGreater(float(rendered[:, :, 1].mean()), float(rendered[:, :, 2].mean()))
+        # Gallery #C7D9FF camera frustum, #84AAFF trajectory trail, and #38BDF8/#F59E0B hands are painted.
+        raster = rendered.astype(int)
+        frustum_px = int((np.abs(raster - np.asarray(renderer.CAMERA_COLOR, dtype=int)).max(axis=2) < 55).sum())
+        trail_px = int((np.abs(raster - np.asarray(renderer.TRAIL_COLOR, dtype=int)).max(axis=2) < 45).sum())
+        left_px = int((np.abs(raster - np.asarray(renderer.HAND_COLORS[0], dtype=int)).max(axis=2) < 60).sum())
+        right_px = int((np.abs(raster - np.asarray(renderer.HAND_COLORS[1], dtype=int)).max(axis=2) < 60).sum())
+        self.assertGreater(frustum_px, 40, "expected visible Gallery #C7D9FF frustum wireframe")
+        self.assertGreater(trail_px, 20, "expected visible Gallery #84AAFF trajectory trail")
+        self.assertGreater(left_px, 20, "expected visible Gallery #38BDF8 left hand")
+        self.assertGreater(right_px, 20, "expected visible Gallery #F59E0B right hand")
 
     def test_trail_accumulates_to_the_current_frame_and_survives_the_camera_body(self):
         import numpy as np
@@ -960,14 +967,15 @@ class DagResultTests(unittest.TestCase):
         pose[:3, 3] = steps[-1]
         trail_bgr = np.asarray(renderer.TRAIL_COLOR, dtype=int)
 
+        base_world = renderer._render_world((640, 400), pose, steps, 0, [hand, hand], [None, None], None,
+                                            [np.full(10, np.nan), np.full(10, np.nan)], intrinsic, (640, 480))
+
         def trail_pixels(frame_index: int) -> int:
             world = renderer._render_world((640, 400), pose, steps, frame_index, [hand, hand], [None, None], None,
                                            [np.full(10, np.nan), np.full(10, np.nan)], intrinsic, (640, 480))
             raster = world.astype(int)
-            # Tight threshold: the blue axis arrow's antialiased rim lands near
-            # BGR [194, 125, 65], which is inside a loose 70 window. At 40 the
-            # match is attributable to the trail itself.
-            return int((np.abs(raster - trail_bgr).max(axis=2) < 40).sum())
+            changed = np.abs(raster - base_world.astype(int)).max(axis=2) > 8
+            return int((changed & (np.abs(raster - trail_bgr).max(axis=2) < 40)).sum())
 
         # The path is painted over the opaque camera body at every frame once it
         # has length -- this is the regression that hid it entirely before.
@@ -1149,15 +1157,19 @@ class DagResultTests(unittest.TestCase):
                      float((hands[1].reshape(-1, 3) @ up).min()))
         self.assertLess(float(np.dot(floor["origin"], up)), lowest)
         self.assertAlmostEqual(float(np.dot(floor["origin"], up)), lowest - renderer._FLOOR_DROP_M, places=2)
-        # Rendering with the track draws the grid without error and keeps the
-        # established dark blue-green style.
+        # Rendering with the track draws the subtle horizontal floor grid over the
+        # Gallery dark slate-blue background (#141F32).
         view = metrics["views"][count // 2]
+        bg = renderer._spatial_background(640, 400)
+        grid_only = bg.copy()
+        renderer._draw_floor_grid(grid_only, floor, view)
+        self.assertGreater(int((np.abs(grid_only.astype(int) - bg.astype(int)).max(axis=2) >= 6).sum()), 200)
         world = renderer._render_world((640, 400), poses[count // 2], poses[:, :3, 3], count // 2,
                                        [hands[0][count // 2], hands[1][count // 2]], [None, None], None,
                                        [np.full(10, np.nan), np.full(10, np.nan)], None, (640, 480),
                                        view=view, floor=floor)
         self.assertEqual(world.shape, (400, 640, 3))
-        self.assertGreater(int((np.abs(world.astype(int) - np.asarray(renderer.GRID_COLOR)).max(axis=2) < 25).sum()), 200)
+        self.assertGreater(float(world[:, :, 0].mean()), float(world[:, :, 1].mean()))
 
     def test_follow_track_keeps_the_fixture_scene_in_frame(self):
         import numpy as np
@@ -1199,8 +1211,12 @@ class DagResultTests(unittest.TestCase):
 
     def test_render_labels_are_english(self):
         source = Path(importlib.import_module("ego_anno.rendering.render_ego_json_overlay").__file__).read_text(encoding="utf-8")
-        self.assertIn("Hand joints overlay", source)
-        self.assertIn("Camera and hands: side-rear follow view", source)
+        body_source = Path(importlib.import_module("ego_anno.rendering.body_pane").__file__).read_text(encoding="utf-8")
+        self.assertIn("Video · Hand Overlay", source)
+        self.assertIn("3D Trajectory", source)
+        self.assertIn("3D Upper Body", source)
+        self.assertNotIn("Body unavailable", source)
+        self.assertNotIn("Body unavailable", body_source)
         self.assertNotIn("fixed side-rear view: camera and hands", source)
         self.assertNotIn("left hand: ", source)
         self.assertNotIn("right hand: ", source)
@@ -1312,15 +1328,17 @@ class DagRenderCase(unittest.TestCase):
         pane_height, pane_width = height - band, width // 2
         return frame[:pane_height, :pane_width], frame[:pane_height, pane_width:pane_width * 2]
 
-    def unavailable_body_notice(self, pane):
-        """Visible yellow notice, independent of the measured hand/camera colors."""
-        return int(((pane[:, :, 1] > 150) & (pane[:, :, 2] > 150) & (pane[:, :, 0] < 100)).sum())
+    def reconstructed_body_pixels(self, pane):
+        """Visible Gallery #C5D8F5 torso pixels in the 3D Upper Body pane."""
+        np = __import__("numpy")
+        torso_bgr = np.array((245, 216, 197), int)
+        return int((np.abs(pane.astype(int) - torso_bgr).max(axis=2) < 55).sum())
 
     def joint_pixels(self, pane):
         total = 0
         for color in HAND_COLORS:
             delta = abs(pane.astype(int) - __import__("numpy").array(color, int)).sum(axis=2)
-            total += int((delta < 60).sum())
+            total += int((delta < 65).sum())
         return total
 
 
@@ -1344,7 +1362,8 @@ class RealDagRenderTests(DagRenderCase):
             source_pane, world_pane, body_pane = self.panes(self.output, frame_index)
             self.assertGreater(self.joint_pixels(source_pane), 0, "no joints over the source frame")
             self.assertGreater(self.joint_pixels(world_pane), 0, "no joints in the 3D pane")
-            self.assertGreater(self.unavailable_body_notice(body_pane), 0, "missing body-unavailable notice")
+            self.assertGreater(self.joint_pixels(body_pane), 0, "no joints in the 3D upper body pane")
+            self.assertGreater(self.reconstructed_body_pixels(body_pane), 0, "missing reconstructed upper body torso")
 
     def test_two_pane_layout_keeps_the_source_size_and_both_panes(self):
         rendering.render_video_result(self.result, self.video, self.output, layout="two-pane")
@@ -1397,7 +1416,8 @@ class RealDagRenderTests(DagRenderCase):
             overlay, world, body = self.panes(self.output, index)
             self.assertGreater(self.joint_pixels(overlay), 0, "v2 hands missing from calibrated video")
             self.assertGreater(self.joint_pixels(world), 0, "v2 hands missing from 3D follow view")
-            self.assertGreater(self.unavailable_body_notice(body), 0)
+            self.assertGreater(self.joint_pixels(body), 0, "v2 hands missing from 3D upper body pane")
+            self.assertGreater(self.reconstructed_body_pixels(body), 0)
 
     def test_cosmos_rejects_an_fps_override(self):
         self.save_json(self.result, physical_result())
@@ -1706,15 +1726,31 @@ class BodyPaneTests(unittest.TestCase):
         # level observer: its right axis has no world-up component (no roll)
         self.assertAlmostEqual(float(view[0, 2]), 0.0, places=12)
 
-    def test_only_supplied_camera_and_hand_geometry_is_drawn(self):
+    def test_reconstructed_body_camera_and_hands_are_drawn(self):
         index = 5
         with mock.patch.object(self.pane.raster, "camera", wraps=self.pane.raster.camera) as camera, \
+                mock.patch.object(self.pane.raster, "body", wraps=self.pane.raster.body) as body, \
                 mock.patch.object(self.pane.raster, "hand", wraps=self.pane.raster.hand) as hand:
             self.pane.render(index, [self.joints[0][index], self.joints[1][index]])
         self.np.testing.assert_allclose(camera.call_args.args[1], self.pane.p(self.poses[index, :3, 3]))
+        body.assert_called_once()
+        reconstructed = body.call_args.args[1]
+        expected_joints = {
+            "head", "neck_top", "c7", "sh_c", "spine0", "spine1", "spine2", "pelvis",
+            "hip_left", "hip_right", "shoulder_left", "elbow_left", "wrist_left",
+            "shoulder_right", "elbow_right", "wrist_right",
+        }
+        self.assertTrue(expected_joints.issubset(reconstructed.keys()))
+        for name in expected_joints:
+            self.assertTrue(self.np.isfinite(reconstructed[name]).all(), name)
         self.assertEqual(hand.call_count, 2)
-        for side, call in enumerate(hand.call_args_list):
-            self.np.testing.assert_allclose(call.args[1], self.pane.p(self.joints[side][index]))
+        seen_sides = {}
+        for call in hand.call_args_list:
+            side = call.args[4]
+            seen_sides[side] = call.args[1]
+        self.assertEqual(set(seen_sides), {0, 1})
+        for side in (0, 1):
+            self.np.testing.assert_allclose(seen_sides[side], self.pane.p(self.joints[side][index]))
         self.np.testing.assert_array_equal(self.pane.offset, self.np.zeros(3))
 
     def test_missing_hand_is_not_held_or_inferred(self):
@@ -1727,9 +1763,11 @@ class BodyPaneTests(unittest.TestCase):
         valid[5] = False
         pane = self.body_pane.BodyPane(self.poses, valid, self.joints, self.up, 30.0, (580, 914))
         with mock.patch.object(pane.raster, "camera") as camera, \
+                mock.patch.object(pane.raster, "body") as body, \
                 mock.patch.object(pane.raster, "hand") as hand:
             pane.render(5, [self.joints[0][5], self.joints[1][5]])
         camera.assert_not_called()
+        body.assert_not_called()
         self.assertEqual(hand.call_count, 2)
 
     def test_display_world_up_is_the_given_up(self):
@@ -1787,12 +1825,21 @@ class InProcessRendererTests(unittest.TestCase):
         frame = frames[3]
         self.assertEqual(frame.shape, (1080, 1920, 3))
         panes = self.renderer._three_pane_layout(1920, 1080)["panes"]
-        for x, _, _, h in panes[1:]:                       # separators between panes
-            self.assertTrue((frame[60:h, x - 1:x + 1] == 60).all())
+        divider = self.np.asarray(self.renderer.DIVIDER_COLOR, dtype=self.np.uint8)
+        for x, _, _, h in panes[1:]:                       # crisp 1px #25324A separators between panes
+            self.assertTrue((frame[60:h, x] == divider).all())
         overlay, world, body = (frame[y:y + h, x:x + w] for x, y, w, h in panes)
-        self.assertGreater(int(((body[:, :, 1] > 150) & (body[:, :, 2] > 150) & (body[:, :, 0] < 100)).sum()), 20)
-        self.assertEqual(int(body[-5:, 5:-5].max()), 0, "skeleton pane background is black")
-        self.assertGreater(float(world[..., 1].mean()), float(world[..., 0].mean()), "follow pane is green")
+        # Both 3D panes use the Gallery dark slate-blue background (#18263C -> #0E1626: B > G > R).
+        for pane_name, pane in (("world", world), ("body", body)):
+            self.assertGreater(float(pane[..., 0].mean()), float(pane[..., 1].mean()), pane_name)
+            self.assertGreater(float(pane[..., 1].mean()), float(pane[..., 2].mean()), pane_name)
+            corner = pane[-5:, 5:25].mean(axis=(0, 1))
+            self.assertLess(float(self.np.abs(corner - self.np.asarray((38, 22, 14))).max()), 15.0, pane_name)
+        # Right pane renders reconstructed Gallery #C5D8F5 torso and #38BDF8/#F59E0B hands.
+        torso_bgr = self.np.asarray((245, 216, 197), dtype=int)
+        self.assertGreater(int((self.np.abs(body.astype(int) - torso_bgr).max(axis=2) < 45).sum()), 80)
+        for hand_bgr in self.renderer.HAND_COLORS:
+            self.assertGreater(int((self.np.abs(body.astype(int) - self.np.asarray(hand_bgr, int)).max(axis=2) < 60).sum()), 20)
 
     def test_follow_background_is_built_once_and_notice_is_drawn_after_crop(self):
         document = physical_result_v2(8)
@@ -1844,34 +1891,497 @@ class InProcessRendererTests(unittest.TestCase):
                 given = np.asarray((0.1, -0.9, -0.4))
                 self.assertTrue(np.allclose(captured["follow"], given / np.linalg.norm(given)))
 
-    def test_two_pane_canvas_is_unchanged_from_e55ff01(self):
-        """Pixel-compare --layout two-pane against the renderer as of commit e55ff01."""
-        repository = Path(__file__).resolve().parents[1]
-        git = shutil.which("git")
-        if git is None:
-            self.skipTest("git is required to load the e55ff01 renderer")
-        completed = subprocess.run([git, "-C", str(repository), "show",
-                                    "e55ff01:src/ego_anno/rendering/render_ego_json_overlay.py"],
-                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-        if completed.returncode:
-            self.skipTest("commit e55ff01 is not available in this checkout")
-        old_path = self.root / "render_ego_json_overlay_e55ff01.py"
-        old_path.write_bytes(completed.stdout)
-        spec = importlib.util.spec_from_file_location("render_ego_json_overlay_e55ff01", old_path)
-        old = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(old)
-        before = self.run_main(old)
-        after = self.run_main(self.renderer, "--layout", "two-pane")
-        self.assertEqual(len(before), len(after))
-        band = self.renderer._caption_band(480)
-        for index, (a, b) in enumerate(zip(before, after)):
-            self.assertEqual(a.shape, (480, 640, 3))
-            # The panes are pixel-identical; the caption band deliberately
-            # gained the explicit "AR labels: not provided" notice.
-            self.assertTrue(self.np.array_equal(a[:a.shape[0] - band], b[:b.shape[0] - band]),
-                            "frame {} pane region differs".format(index))
-            self.assertFalse(self.np.array_equal(a[-band:], b[-band:]),
-                             "frame {} band should carry the no-labels notice".format(index))
+    def test_gallery_visual_contract_across_all_three_panes(self):
+        """Verify Gallery palette, skeleton+mesh coexistence, upper-body rig, and Activity + L/R caption band."""
+        np = self.np
+        labels_path = self.root / "ar-wgo-lr.json"
+        labels_path.write_text(json.dumps([
+            {"start_sec": 0.0, "end_sec": 0.6, "subtask": "L: rest on desktop, R: wipe desktop with cloth"},
+        ]), encoding="utf-8")
+        activities_path = self.root / "ar-activities-lr.json"
+        activities_path.write_text(json.dumps({
+            "schema": "anneal.ar.activities.v1",
+            "grammar": "hier_linear_v1",
+            "activities": [
+                {"label": "wipe desktop with cloth", "start_sec": 0.0, "end_sec": 0.6,
+                 "segment_start": 0, "segment_end": 0}
+            ],
+            "raw_text": "wipe desktop with cloth",
+        }), encoding="utf-8")
+
+        frames = self.run_main(
+            self.renderer, "--labels", str(labels_path), "--activities", str(activities_path)
+        )
+        frame = frames[4]
+        panes = self.renderer._three_pane_layout(1920, 1080)["panes"]
+        overlay, world, body = (frame[y:y + h, x:x + w] for x, y, w, h in panes)
+
+        # Left (#38BDF8) and Right (#F59E0B) hand colors present in all 3 panes.
+        for pane_name, pane in (("overlay", overlay), ("world", world), ("body", body)):
+            raster = pane.astype(int)
+            for side_name, col in (("left", self.renderer.HAND_COLORS[0]), ("right", self.renderer.HAND_COLORS[1])):
+                count = int((np.abs(raster - np.asarray(col, int)).max(axis=2) < 60).sum())
+                self.assertGreater(count, 20, f"missing {side_name} hand in {pane_name}")
+
+        # Bottom caption band: Activity #1E5FC2 pill, L #38BDF8 & R #F59E0B badges,
+        # 3-track segmented timeline bars (Activity / Left / Right), and #4F8EF7 playhead needle.
+        band = self.renderer._caption_band(1080)
+        band_img = frame[-band:].astype(int)
+        caption_top = band_img[:88]
+        timeline_bot = band_img[90:]
+        act_pill_px = int((np.abs(caption_top - np.asarray(self.renderer.ACTIVITY_PILL_BG, int)).max(axis=2) < 25).sum())
+        l_badge_px = int((np.abs(caption_top - np.asarray(self.renderer.HAND_COLORS[0], int)).max(axis=2) < 40).sum())
+        r_badge_px = int((np.abs(caption_top - np.asarray(self.renderer.HAND_COLORS[1], int)).max(axis=2) < 40).sum())
+        act_bar_px = int((np.abs(timeline_bot - np.asarray(self.renderer.SEG_SUBTASK_ACTIVE_BG, int)).max(axis=2) < 25).sum())
+        left_bar_px = int((np.abs(timeline_bot - np.asarray(self.renderer.SEG_LEFT_ACTIVE_BG, int)).max(axis=2) < 25).sum())
+        right_bar_px = int((np.abs(timeline_bot - np.asarray(self.renderer.SEG_RIGHT_ACTIVE_BG, int)).max(axis=2) < 25).sum())
+        playhead_px = int((np.abs(timeline_bot - np.asarray(self.renderer.PLAYHEAD_COLOR, int)).max(axis=2) < 25).sum())
+        self.assertGreater(act_pill_px, 200, "missing #1E5FC2 ACTIVITY pill")
+        self.assertGreater(l_badge_px, 20, "missing #38BDF8 L badge")
+        self.assertGreater(r_badge_px, 20, "missing #F59E0B R badge")
+        self.assertGreater(act_bar_px, 2000, "missing active Activity timeline track")
+        self.assertGreater(left_bar_px, 2000, "missing active Left timeline track")
+        self.assertGreater(right_bar_px, 2000, "missing active Right timeline track")
+        self.assertGreater(playhead_px, 80, "missing #4F8EF7 timeline playhead")
+
+        # Verify 21-joint skeleton is STILL drawn ON TOP when a MANO mesh is present in _render_world.
+        pose = np.eye(4, dtype=float)
+        hand = np.asarray(dag_document(1)["逐帧轨迹"][0]["帧1"]["手0"]["手部21点坐标"], dtype=float)
+        fake_mesh = hand[:4].copy()
+        fake_faces = np.array([[0, 1, 2], [0, 2, 3]], dtype=np.int32)
+        fake_assets = mock.MagicMock()
+        fake_assets.faces.return_value = fake_faces
+        with mock.patch.object(self.renderer, "_draw_mesh_pixels", wraps=self.renderer._draw_mesh_pixels) as draw_mesh, \
+                mock.patch.object(self.renderer, "_draw_world_skeleton", wraps=self.renderer._draw_world_skeleton) as draw_skel:
+            self.renderer._render_world((640, 400), pose, np.zeros((2, 3)), 1, [hand, np.full((21, 3), np.nan)],
+                                        [fake_mesh, None], fake_assets)
+        draw_mesh.assert_called_once()
+        draw_skel.assert_called_once()
+
+    def test_ar_subtitles_have_no_ar_or_unverified_prefix(self):
+        """Raw ar-wgo.json and sidecar subtitles render clean text without AR / unverified prefixes."""
+        segments = [{"start_sec": 0.0, "end_sec": 0.3, "subtask": "pick up the cup"}]
+        cases = (
+            ("raw_ar_wgo", segments),
+            ("unverified_sidecar", labels_sidecar(self.video, segments, target=None)),
+            ("verified_sidecar", labels_sidecar(self.video, segments, target="c" * 64)),
+        )
+        original = self.renderer._draw_subtitle
+        for case_name, payload in cases:
+            with self.subTest(case=case_name):
+                labels_path = self.root / f"{case_name}.json"
+                labels_path.write_text(json.dumps(payload), encoding="utf-8")
+                seen = []
+
+                def capture_draw(canvas, structured, narrative, frame_index, frame_count,
+                                 band_height, label_lines=None, label_notice=None):
+                    seen.append((frame_index, label_lines, label_notice))
+                    original(canvas, structured, narrative, frame_index, frame_count,
+                             band_height, label_lines=label_lines, label_notice=label_notice)
+
+                with mock.patch.object(self.renderer, "_draw_subtitle", side_effect=capture_draw):
+                    self.run_main(self.renderer, "--labels", str(labels_path))
+                self.assertEqual(len(seen), 8)
+                active_lines = seen[0][1]
+                self.assertEqual(active_lines, ["pick up the cup"])
+                for _, lines, notice in seen:
+                    self.assertIsNone(notice)
+                    for line in lines or ():
+                        self.assertFalse(line.startswith("AR:"), line)
+                        self.assertFalse(line.startswith("AR (unverified):"), line)
+
+    def test_cosmos_subtitles_omit_boilerplate_narrative(self):
+        """Cosmos rendering emits empty narrative on frame 0 and frame > 0 (no I0 / Predicted boilerplate)."""
+        self.result.write_text(json.dumps(physical_result_v2(8)), encoding="utf-8")
+        labels_path = self.root / "cosmos-ar-wgo.json"
+        labels_path.write_text(json.dumps([
+            {"start_sec": 0.0, "end_sec": 0.2, "subtask": "reach for mug"},
+        ]), encoding="utf-8")
+        original = self.renderer._draw_subtitle
+        seen = []
+
+        def capture_draw(canvas, structured, narrative, frame_index, frame_count,
+                         band_height, label_lines=None, label_notice=None):
+            seen.append((frame_index, structured, narrative, label_lines, label_notice))
+            original(canvas, structured, narrative, frame_index, frame_count,
+                     band_height, label_lines=label_lines, label_notice=label_notice)
+
+        with mock.patch.object(self.renderer, "_draw_subtitle", side_effect=capture_draw):
+            frames = self.run_main(self.renderer, "--labels", str(labels_path))
+        self.assertEqual(len(seen), 8)
+        for frame_index, structured, narrative, label_lines, label_notice in seen:
+            self.assertEqual(structured, "", f"frame {frame_index}")
+            self.assertEqual(narrative, "", f"frame {frame_index}")
+            self.assertIsNone(label_notice)
+            if frame_index == 0:
+                self.assertEqual(label_lines, ["reach for mug"])
+        # Gap frame (t = 7/15s > 0.2s) has neither active label nor boilerplate narrative:
+        # the caption text area above the timeline (excluding the right-aligned timecode) stays uniformly #0D1421.
+        band = self.renderer._caption_band(1080)
+        gap_text_region = frames[7][-band + 2:-band + 88, :1520]
+        bg_color = self.np.asarray(self.renderer.BAND_BG_COLOR, dtype=self.np.uint8)
+        self.assertTrue((gap_text_region == bg_color).all(), "gap frame caption text region should have no boilerplate text")
+
+    def test_explicit_activities_flag_renders_activity_header_above_atomic_action(self):
+        """Explicit --activities renders Activity line above atomic action inside caption band without altering panes."""
+        self.result.write_text(json.dumps(physical_result_v2(8)), encoding="utf-8")
+        labels_path = self.root / "ar-wgo.json"
+        labels_path.write_text(json.dumps([
+            {"start_sec": 0.0, "end_sec": 0.2, "subtask": "pick up the cloth"},
+            {"start_sec": 0.2, "end_sec": 0.4, "subtask": "wipe surface"},
+        ]), encoding="utf-8")
+        activities_path = self.root / "custom-activities.json"
+        activities_path.write_text(json.dumps({
+            "schema": "anneal.ar.activities.v1",
+            "grammar": "hier_linear_v1",
+            "activities": [
+                {
+                    "label": "wipe desktop with cloth",
+                    "start_sec": 0.0,
+                    "end_sec": 0.4,
+                    "segment_start": 0,
+                    "segment_end": 1,
+                }
+            ],
+            "raw_text": "## wipe desktop with cloth",
+        }), encoding="utf-8")
+
+        frames_plain = self.run_main(self.renderer, "--labels", str(labels_path))
+        original = self.renderer._draw_subtitle
+        seen = []
+
+        def capture_draw(canvas, structured, narrative, frame_index, frame_count,
+                         band_height, label_lines=None, label_notice=None, activity_lines=None):
+            seen.append((frame_index, label_lines, label_notice, activity_lines))
+            original(canvas, structured, narrative, frame_index, frame_count,
+                     band_height, label_lines=label_lines, label_notice=label_notice,
+                     activity_lines=activity_lines)
+
+        with mock.patch.object(self.renderer, "_draw_subtitle", side_effect=capture_draw):
+            frames_act = self.run_main(
+                self.renderer, "--labels", str(labels_path), "--activities", str(activities_path)
+            )
+
+        self.assertEqual(len(seen), 8)
+        self.assertEqual(seen[0][1], ["pick up the cloth"])
+        self.assertEqual(seen[0][3], ["Activity: wipe desktop with cloth"])
+        # Gap frame t = 7/15s (~0.467s > 0.4s): neither activity nor atomic action active.
+        self.assertIsNone(seen[7][3])
+        self.assertEqual(seen[7][1], [])
+
+        # Pixel check: 3 panes above caption band are 100% identical; inside the caption area
+        # the Gallery #1E5FC2 ACTIVITY pill sits strictly above the atomic action line.
+        band = self.renderer._caption_band(1080)
+        self.assertTrue(self.np.array_equal(frames_plain[0][:-band], frames_act[0][:-band]))
+        act_band = frames_act[0][-band:].astype(int)
+        caption_top = act_band[:88]
+        pill_bgr = self.np.asarray(self.renderer.ACTIVITY_PILL_BG, dtype=int)
+        pill_rows = self.np.where(self.np.abs(caption_top - pill_bgr).max(axis=2) < 25)[0]
+        self.assertGreater(len(pill_rows), 100, "expected visible #1E5FC2 ACTIVITY pill pixels")
+        # Atomic action row sits strictly below the Activity pill and above the timeline divider.
+        below_pill = caption_top[int(pill_rows.max()) + 4:86]
+        bg_bgr = self.np.asarray(self.renderer.BAND_BG_COLOR, dtype=int)
+        action_rows = self.np.where(self.np.abs(below_pill - bg_bgr).max(axis=2) > 60)[0]
+        self.assertGreater(len(action_rows), 20, "expected visible atomic action pixels below Activity header")
+        # Gap frame has no active activity pill or caption in the top caption area (stays identical to plain render),
+        # while the bottom timeline shows the inactive Activity track.
+        self.assertTrue(self.np.array_equal(frames_plain[7][:-band + 88], frames_act[7][:-band + 88]))
+        self.assertFalse(self.np.array_equal(frames_plain[7][-band + 90:], frames_act[7][-band + 90:]))
+
+    def test_sibling_activities_auto_discovery_and_empty_activities_compatibility(self):
+        """Omitting --activities auto-discovers sibling ar-activities.json / activities.json; empty activities stays unchanged."""
+        self.result.write_text(json.dumps(physical_result_v2(8)), encoding="utf-8")
+        sub_dir = self.root / "auto_disc"
+        sub_dir.mkdir()
+        labels_path = sub_dir / "ar-wgo.json"
+        labels_path.write_text(json.dumps([
+            {"start_sec": 0.0, "end_sec": 0.3, "subtask": "grasp bottle"},
+        ]), encoding="utf-8")
+        frames_no_sibling = self.run_main(self.renderer, "--labels", str(labels_path))
+
+        # Empty activities list -> identical pixels to non-activity render!
+        sibling = sub_dir / "ar-activities.json"
+        sibling.write_text(json.dumps({
+            "schema": "anneal.ar.activities.v1",
+            "grammar": "wsyz_flat_v1",
+            "activities": [],
+            "raw_text": "",
+        }), encoding="utf-8")
+        frames_empty = self.run_main(self.renderer, "--labels", str(labels_path))
+        for idx in range(len(frames_no_sibling)):
+            self.assertTrue(self.np.array_equal(frames_no_sibling[idx], frames_empty[idx]))
+
+        # Non-empty sibling ar-activities.json -> auto-discovered without --activities!
+        sibling.write_text(json.dumps({
+            "schema": "anneal.ar.activities.v1",
+            "grammar": "hier_linear_v1",
+            "activities": [
+                {"label": "pour water", "start_sec": 0.0, "end_sec": 0.3, "segment_start": 0, "segment_end": 0}
+            ],
+            "raw_text": "## pour water",
+        }), encoding="utf-8")
+        original = self.renderer._draw_subtitle
+        seen = []
+
+        def capture_draw(canvas, structured, narrative, frame_index, frame_count,
+                         band_height, label_lines=None, label_notice=None, activity_lines=None):
+            seen.append((frame_index, activity_lines))
+            original(canvas, structured, narrative, frame_index, frame_count,
+                     band_height, label_lines=label_lines, label_notice=label_notice,
+                     activity_lines=activity_lines)
+
+        with mock.patch.object(self.renderer, "_draw_subtitle", side_effect=capture_draw):
+            self.run_main(self.renderer, "--labels", str(labels_path))
+        self.assertEqual(seen[0][1], ["Activity: pour water"])
+
+        # Fallback sibling name activities.json (e.g. ar/wgo.json + ar/activities.json)
+        ar_dir = self.root / "ar_nested"
+        ar_dir.mkdir()
+        nested_wgo = ar_dir / "wgo.json"
+        nested_wgo.write_text(labels_path.read_text(encoding="utf-8"), encoding="utf-8")
+        (ar_dir / "activities.json").write_text(sibling.read_text(encoding="utf-8"), encoding="utf-8")
+        seen.clear()
+        with mock.patch.object(self.renderer, "_draw_subtitle", side_effect=capture_draw):
+            self.run_main(self.renderer, "--labels", str(nested_wgo))
+        self.assertEqual(seen[0][1], ["Activity: pour water"])
+
+        # Unrelated/invalid sibling activities.json is gracefully ignored during auto-discovery
+        (ar_dir / "activities.json").write_text('{"schema": "other.v1"}', encoding="utf-8")
+        seen.clear()
+        with mock.patch.object(self.renderer, "_draw_subtitle", side_effect=capture_draw):
+            self.run_main(self.renderer, "--labels", str(nested_wgo))
+        self.assertIsNone(seen[0][1])
+
+    def test_explicit_malformed_activities_fails_cleanly(self):
+        """Explicit --activities with malformed JSON or wrong schema exits with an error."""
+        self.result.write_text(json.dumps(physical_result_v2(8)), encoding="utf-8")
+        bad_act = self.root / "bad-activities.json"
+        bad_act.write_text("{not valid json", encoding="utf-8")
+        with self.assertRaises(SystemExit):
+            self.run_main(self.renderer, "--activities", str(bad_act))
+
+    def test_bilateral_carryover_resolution_and_3track_timeline_with_playhead(self):
+        """Verify L: = carry-over resolves to prior action, 3-track bars render, and playhead advances."""
+        np = self.np
+        labels_path = self.root / "ar-wgo-carry.json"
+        labels_path.write_text(json.dumps([
+            {"start_sec": 0.0, "end_sec": 0.2, "subtask": "L: rest on desktop, R: no visible action"},
+            {"start_sec": 0.2, "end_sec": 0.6, "subtask": "L: =, R: wipe desktop with cloth"},
+        ]), encoding="utf-8")
+        activities_path = self.root / "ar-act-carry.json"
+        activities_path.write_text(json.dumps({
+            "schema": "anneal.ar.activities.v1",
+            "grammar": "hier_linear_v1",
+            "activities": [
+                {"label": "wipe desktop with cloth", "start_sec": 0.0, "end_sec": 0.6,
+                 "segment_start": 0, "segment_end": 1},
+            ],
+            "raw_text": "wipe desktop with cloth",
+        }), encoding="utf-8")
+
+        original = self.renderer._draw_subtitle
+        seen_lines = []
+
+        def capture_draw(canvas, structured, narrative, frame_index, frame_count,
+                         band_height, label_lines=None, label_notice=None, activity_lines=None):
+            seen_lines.append((frame_index, list(label_lines or ())))
+            original(canvas, structured, narrative, frame_index, frame_count,
+                     band_height, label_lines=label_lines, label_notice=label_notice,
+                     activity_lines=activity_lines)
+
+        with mock.patch.object(self.renderer, "_draw_subtitle", side_effect=capture_draw):
+            frames = self.run_main(
+                self.renderer, "--labels", str(labels_path), "--activities", str(activities_path)
+            )
+        # Frame 5 (t = 5/15 = 0.333s >= 0.2s) must display resolved "L: rest on desktop", never "L: =".
+        self.assertEqual(seen_lines[5][1], ["L: rest on desktop, R: wipe desktop with cloth"])
+        self.assertNotIn("L: =", " ".join(seen_lines[5][1]))
+
+        band = self.renderer._caption_band(1080)
+        tl_early = frames[1][-band + 90:].astype(int)
+        tl_late = frames[6][-band + 90:].astype(int)
+        # On frame 6 (t = 0.40s), the Right track shows BOTH inactive [0, 0.2] and active [0.2, 0.6] fills.
+        r_inactive_px = int((np.abs(tl_late - np.asarray(self.renderer.SEG_RIGHT_BG, int)).max(axis=2) < 20).sum())
+        r_active_px = int((np.abs(tl_late - np.asarray(self.renderer.SEG_RIGHT_ACTIVE_BG, int)).max(axis=2) < 20).sum())
+        l_active_px = int((np.abs(tl_late - np.asarray(self.renderer.SEG_LEFT_ACTIVE_BG, int)).max(axis=2) < 20).sum())
+        act_active_px = int((np.abs(tl_late - np.asarray(self.renderer.SEG_SUBTASK_ACTIVE_BG, int)).max(axis=2) < 20).sum())
+        self.assertGreater(r_inactive_px, 500, "missing inactive Right segment fill")
+        self.assertGreater(r_active_px, 1500, "missing active Right segment fill")
+        self.assertGreater(l_active_px, 2000, "missing continuous active Left segment fill")
+        self.assertGreater(act_active_px, 2000, "missing active Activity segment fill")
+
+        # Playhead needle core (#EDF2FA over #4F8EF7) advances strictly rightward from frame 1 to frame 6.
+        ph_col = np.asarray(self.renderer.PLAYHEAD_COLOR, int)
+        early_xs = np.where((np.abs(tl_early[:75] - ph_col).max(axis=2) < 20).sum(axis=0) > 40)[0]
+        late_xs = np.where((np.abs(tl_late[:75] - ph_col).max(axis=2) < 20).sum(axis=0) > 40)[0]
+        self.assertGreater(len(early_xs), 0, "missing early playhead needle")
+        self.assertGreater(len(late_xs), 0, "missing late playhead needle")
+        self.assertGreater(int(late_xs.mean()), int(early_xs.mean()) + 200)
+
+    def test_unlabeled_render_keeps_single_progress_bar_and_source_palm_fallback(self):
+        """Unlabeled renders show the single 4px progress bar; no-MANO Pane 1 draws translucent palm fill."""
+        np = self.np
+        frames = self.run_main(self.renderer)
+        band = self.renderer._caption_band(1080)
+        band_img = frames[5][-band:].astype(int)
+        # Single 4px progress bar at the bottom of the band (no 3-track segmented rails).
+        prog_px = int((np.abs(band_img[-24:] - np.asarray(self.renderer.PROGRESS_FILL, int)).max(axis=2) < 25).sum())
+        self.assertGreater(prog_px, 100, "unlabeled render must keep the 4px #4F8EF7 progress bar")
+
+        # Pane 1 fallback palm fill: _render_source_hand draws translucent palm hull when MANO assets are absent,
+        # and skips palm fill when MANO mesh triangles are drawn.
+        pose = np.eye(4, dtype=float)
+        intrinsic = np.asarray(dag_document(1)["Metadata"]["相机内参"], dtype=float)
+        hand = np.asarray(dag_document(1)["逐帧轨迹"][0]["帧1"]["手0"]["手部21点坐标"], dtype=float)
+        proj = np.asarray(dag_document(1)["逐帧轨迹"][0]["帧1"]["手0"]["手部21点投影坐标"], dtype=float)
+        canvas_no_mano = np.zeros((480, 640, 3), dtype=np.uint8)
+        with mock.patch.object(self.renderer, "_draw_source_skeleton", wraps=self.renderer._draw_source_skeleton) as skel:
+            self.renderer._render_source_hand(
+                canvas_no_mano, 0, hand, proj, np.full(10, np.nan), pose, intrinsic, True, None
+            )
+        self.assertTrue(skel.call_args.kwargs.get("draw_palm"), "expected palm hull fallback when MANO is absent")
+        # Translucent palm fill blends color at alpha=0.28 onto black -> non-zero bluish interior pixels.
+        palm_tint = (canvas_no_mano[:, :, 0] > 40) & (canvas_no_mano[:, :, 0] < 120) & (canvas_no_mano[:, :, 1] > 30)
+        self.assertGreater(int(palm_tint.sum()), 30, "expected translucent palm fill pixels in Pane 1")
+
+        # When MANO mesh IS drawn, draw_palm stays False (MANO path untouched).
+        canvas_with_mano = np.zeros((480, 640, 3), dtype=np.uint8)
+        fake_assets = mock.MagicMock()
+        fake_assets.reconstruct.return_value = hand[:4].copy()
+        fake_assets.faces.return_value = np.array([[0, 1, 2], [0, 2, 3]], dtype=np.int32)
+        fake_assets.models = {"left": {"weights": np.zeros((4, 16), dtype=float)}}
+        with mock.patch.object(self.renderer, "_draw_mesh_pixels", return_value=2), \
+                mock.patch.object(self.renderer, "_draw_source_skeleton", wraps=self.renderer._draw_source_skeleton) as skel:
+            self.renderer._render_source_hand(
+                canvas_with_mano, 0, hand, proj, np.zeros(10, dtype=float), pose, intrinsic, True, fake_assets
+            )
+        self.assertFalse(skel.call_args.kwargs.get("draw_palm"), "MANO mesh path must not add fallback palm fill")
+
+
+class ActivitiesContractTests(unittest.TestCase):
+    def test_parse_bilateral_tracks_resolves_carryover_merges_and_falls_back(self):
+        from ego_anno.rendering import labels as labels_mod
+
+        # V4 carry-over notation: L: = resolves to prior action and merges adjacent identical intervals.
+        v4_segments = [
+            (0.0, 2.07, "L: rest on desktop, R: no visible action"),
+            (2.07, 16.066666, "L: =, R: wipe desktop with cloth"),
+        ]
+        parsed = labels_mod.parse_bilateral_tracks(v4_segments)
+        self.assertTrue(parsed["is_bilateral"])
+        self.assertEqual(parsed["left"], [(0.0, 16.066666, "rest on desktop")])
+        self.assertEqual(parsed["right"], [
+            (0.0, 2.07, "no visible action"),
+            (2.07, 16.066666, "wipe desktop with cloth"),
+        ])
+        self.assertEqual(parsed["subtask"], [])
+        self.assertEqual(parsed["resolved"], [
+            (0.0, 2.07, "L: rest on desktop, R: no visible action"),
+            (2.07, 16.066666, "L: rest on desktop, R: wipe desktop with cloth"),
+        ])
+
+        # Chained R: = and non-adjacent gap preservation (gaps > 1ms do not merge).
+        chained = [
+            (0.0, 1.0, "L: hold bowl, R: stir soup"),
+            (1.0, 2.0, "L: =, R: ="),
+            (4.0, 5.0, "L: =, R: put down spoon"),
+        ]
+        parsed_chain = labels_mod.parse_bilateral_tracks(chained)
+        self.assertEqual(parsed_chain["left"], [(0.0, 2.0, "hold bowl"), (4.0, 5.0, "hold bowl")])
+        self.assertEqual(parsed_chain["right"], [(0.0, 2.0, "stir soup"), (4.0, 5.0, "put down spoon")])
+        self.assertEqual(parsed_chain["resolved"][2], (4.0, 5.0, "L: hold bowl, R: put down spoon"))
+
+        # Leading '=' without any prior action never fabricates text.
+        leading_eq = [(0.0, 1.0, "L: =, R: reach for mug")]
+        parsed_lead = labels_mod.parse_bilateral_tracks(leading_eq)
+        self.assertEqual(parsed_lead["left"], [(0.0, 1.0, "=")])
+        self.assertEqual(parsed_lead["resolved"], [(0.0, 1.0, "L: =, R: reach for mug")])
+
+        # Legacy free-form segments fall back cleanly to the single subtask track.
+        legacy = [(0.0, 1.5, "pick up the cup"), (1.5, 3.0, "pour water")]
+        parsed_legacy = labels_mod.parse_bilateral_tracks(legacy)
+        self.assertFalse(parsed_legacy["is_bilateral"])
+        self.assertEqual(parsed_legacy["left"], [])
+        self.assertEqual(parsed_legacy["right"], [])
+        self.assertEqual(parsed_legacy["subtask"], legacy)
+        self.assertEqual(parsed_legacy["resolved"], legacy)
+
+        # Empty input is handled cleanly.
+        self.assertEqual(
+            labels_mod.parse_bilateral_tracks([]),
+            {"is_bilateral": False, "left": [], "right": [], "subtask": [], "resolved": []},
+        )
+    def test_load_activities_validates_sorts_and_rejects_malformed(self):
+        from ego_anno.rendering import labels as labels_mod
+        self.assertEqual(labels_mod.RENDER_RECIPE_VERSION, 3)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            valid = root / "ar-activities.json"
+            valid.write_text(json.dumps({
+                "schema": "anneal.ar.activities.v1",
+                "grammar": "hier_linear_v1",
+                "activities": [
+                    {"label": "  fold   towel ", "start_sec": 5.0, "end_sec": 10.0, "segment_start": 2, "segment_end": 3},
+                    {"label": "wipe desk", "start_sec": 0.0, "end_sec": 5.0, "segment_start": 0, "segment_end": 1},
+                    {"label": "idle check", "start_sec": 10.0, "end_sec": 12.0},
+                ],
+                "raw_text": "raw",
+            }), encoding="utf-8")
+            items = labels_mod.load_activities(valid)
+            self.assertEqual(items, [
+                (0.0, 5.0, "wipe desk", 0, 1),
+                (5.0, 10.0, "fold towel", 2, 3),
+                (10.0, 12.0, "idle check", None, None),
+            ])
+            self.assertEqual(labels_mod.active_activity(items, 2.5), "wipe desk")
+            self.assertEqual(labels_mod.active_activity(items, 5.0), "fold towel")
+            self.assertIsNone(labels_mod.active_activity(items, 12.0))
+
+            # Disambiguate overlapping timestamp tie via active_segment_indices
+            overlapping = [
+                (0.0, 5.0, "first task", 0, 1),
+                (4.0, 8.0, "second task", 2, 3),
+            ]
+            self.assertEqual(labels_mod.active_activity(overlapping, 4.5, active_segment_indices=[2]), "second task")
+            self.assertEqual(labels_mod.active_activity(overlapping, 4.5, active_segment_indices=[1]), "first task")
+
+            # Empty activities list with null grammar/raw_text (WSYZ / fallback) is legal
+            empty_path = root / "empty.json"
+            empty_path.write_text(json.dumps({
+                "schema": "anneal.ar.activities.v1",
+                "grammar": None,
+                "activities": [],
+                "raw_text": None,
+            }), encoding="utf-8")
+            self.assertEqual(labels_mod.load_activities(empty_path), [])
+
+            # Malformed JSON & schema violations raise ValueError
+            bad_cases = [
+                "{not-json",
+                json.dumps([]),
+                json.dumps({"schema": "wrong.v1", "activities": []}),
+                json.dumps({"schema": "anneal.ar.activities.v1", "activities": "not-a-list"}),
+                json.dumps({"schema": "anneal.ar.activities.v1", "activities": [{"label": "  ", "start_sec": 0, "end_sec": 1}]}),
+                json.dumps({"schema": "anneal.ar.activities.v1", "activities": [{"label": "ok", "start_sec": 2, "end_sec": 1}]}),
+                json.dumps({"schema": "anneal.ar.activities.v1", "activities": [{"label": "ok", "start_sec": False, "end_sec": 1}]}),
+                json.dumps({"schema": "anneal.ar.activities.v1", "activities": [{"label": "ok", "start_sec": 0, "end_sec": 1, "segment_start": 3, "segment_end": 1}]}),
+            ]
+            for idx, raw in enumerate(bad_cases):
+                bad_path = root / f"bad_{idx}.json"
+                bad_path.write_text(raw, encoding="utf-8")
+                with self.subTest(bad_index=idx), self.assertRaises(ValueError):
+                    labels_mod.load_activities(bad_path)
+
+    def test_cli_render_forwards_activities_flag(self):
+        from ego_anno import cli
+        with mock.patch.object(rendering, "render_video_result", return_value=Path("out.mp4")) as mocked:
+            code = cli.main([
+                "render", "--result", "r.json", "--video", "v.mp4",
+                "--labels", "ar-wgo.json", "--activities", "ar-activities.json", "-o", "out.mp4",
+            ])
+        self.assertEqual(code, 0)
+        self.assertEqual(mocked.call_args.kwargs["activities"], "ar-activities.json")
+        self.assertEqual(mocked.call_args.kwargs["labels"], "ar-wgo.json")
 
 
 if __name__ == "__main__":

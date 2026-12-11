@@ -120,7 +120,7 @@ def test_floor_and_world_up():
 def test_letterbox_and_pil_text(monkeypatch):
     canvas = overlay._resize_to_contain(np.full((10, 20, 3), 200, dtype=np.uint8), 40, 40)
     np.testing.assert_array_equal(canvas[10:30], 200)
-    np.testing.assert_array_equal(canvas[0, 0], [18, 20, 23])
+    np.testing.assert_array_equal(canvas[0, 0], list(overlay.BAND_BG_COLOR))
     overlay._put_text_mixed(canvas, "ASCII", (1, 20), 12, (255, 255, 255))
     # Exercise the optional PIL adapter without requiring Pillow in the render extra.
     draws = []
@@ -214,15 +214,16 @@ def test_caption_band_preserves_video_pixels(notice, labels):
 
 def test_label_half_open_intervals_and_subtitle_cursor():
     segments = [(0, 1, "first"), (1, 2, "second")]
+    assert overlay._label_lines_for_frame(segments, 1, "", 500) == ["second"]
+    assert overlay._label_lines_for_frame(segments, 2, "", 500) == []
     assert overlay._label_lines_for_frame(segments, 1, "AR: ", 500) == ["AR: second"]
-    assert overlay._label_lines_for_frame(segments, 2, "AR: ", 500) == []
     assert len(overlay._label_lines_for_frame([(0, 2, "word " * 30)], 1, "", 50)) == 2
     rows = [{"起始帧": [2, 3], "总体描述": " action "}]
     assert overlay._subtitle_for_frame(rows, 0, 0) == ("", "", 0)
     assert overlay._subtitle_for_frame(rows, 1, 0) == ("", "action", 0)
     assert overlay._subtitle_for_frame(rows, 3, 0) == ("", "", 1)
-    assert "I0" in overlay._subtitle_for_frame([], 0, 0, cosmos=True)[1]
-    assert "Predicted" in overlay._subtitle_for_frame([], 1, 0, cosmos=True)[1]
+    assert overlay._subtitle_for_frame([], 0, 0, cosmos=True) == ("", "", 0)
+    assert overlay._subtitle_for_frame([], 1, 0, cosmos=True) == ("", "", 0)
 
 
 @pytest.mark.parametrize("arguments,code", [(["--help"], 0), ([], 2),

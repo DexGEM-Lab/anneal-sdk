@@ -153,6 +153,27 @@ def _prepare_labels(labels, video_path):
     return labels_path
 
 
+def _prepare_activities(activities):
+    """Validate an explicit ``anneal.ar.activities.v1`` file and return its resolved path."""
+    from . import labels as labels_module
+    activities_path = Path(activities).expanduser().resolve()
+    try:
+        labels_module.load_activities(activities_path)
+    except (OSError, ValueError) as exc:
+        raise ClientError("activities file is invalid: {}".format(exc)) from None
+    return activities_path
+
+
+def _resolve_activities_argument(activities, labels_path):
+    """Return validated explicit or auto-discovered sibling activities Path, or None."""
+    if activities is not None:
+        return _prepare_activities(activities)
+    if labels_path is not None:
+        from . import labels as labels_module
+        return labels_module.discover_sibling_activities(labels_path)
+    return None
+
+
 def _default_size(layout, source_size):
     return list(THREE_PANE_SIZE) if layout == "three-pane" else source_size
 
@@ -170,7 +191,7 @@ def _subprocess_environment():
     # Render is entirely offline; do not expose client credentials to either
     # child, including when a caller selected an overridden API endpoint.
     return {key: value for key, value in os.environ.items()
-            if not key.upper().startswith("EGO_ANNO_") and "API_KEY" not in key.upper()}
+            if not key.upper().startswith(("ANNEAL_", "EGO_ANNO_")) and "API_KEY" not in key.upper()}
 
 
 def _run(command, environment, label):
@@ -219,13 +240,12 @@ def _encode_renderer_output(result_path, video_path, camera_path, destination, w
 def _surface_notice(mano_dir):
     if mano_dir is None:
         print("notice: licensed MANO assets are not distributed with this client; "
-              "rendering hand skeletons, not server surface parity. Supply the same licensed "
-              "--mano-dir assets as the server for offline surfaces, or use "
-              "request-render/download-rendered for the identical server MP4.", flush=True)
+              "rendering 21-joint hand skeletons. Supply licensed --mano-dir assets "
+              "(HAND_LEFT.pkl + HAND_RIGHT.pkl) for offline MANO hand surfaces.", flush=True)
 
 
 def render_result(result, inputs, output, width=None, height=None, mano_dir=None, layout="three-pane",
-                  labels=None):
+                  labels=None, activities=None):
     """Render a saved e2e bundle and atomically publish a browser-playable MP4.
 
     ``inputs`` is the directory written by ``submit --save-inputs``. Its video
@@ -247,12 +267,15 @@ def render_result(result, inputs, output, width=None, height=None, mano_dir=None
         inputs_path = Path(inputs).expanduser().resolve()
         destination = Path(output).expanduser().resolve()
         labels_path = Path(labels).expanduser().resolve() if labels is not None else None
+        activities_path = Path(activities).expanduser().resolve() if activities is not None else None
         video_path = inputs_path / "video.mp4"
         camera_path = inputs_path / "camera.json"
         submission_path = inputs_path / "submission.json"
         protected = [result_path, video_path.resolve(), camera_path.resolve(), submission_path.resolve()]
         if labels_path is not None:
             protected.append(labels_path)
+        if activities_path is not None:
+            protected.append(activities_path)
         _refuse_collision(destination, protected)
         extra = [] if mano_dir is None else ["--mano-dir", str(_check_mano_dir(mano_dir))]
         document = _read_object(result_path, "result")
@@ -281,6 +304,10 @@ def render_result(result, inputs, output, width=None, height=None, mano_dir=None
             capture.release()
         if labels_path is not None:
             extra.extend(["--labels", str(_prepare_labels(labels_path, video_path))])
+        resolved_activities = _resolve_activities_argument(activities_path, labels_path)
+        if resolved_activities is not None:
+            _refuse_collision(destination, [resolved_activities])
+            extra.extend(["--activities", str(resolved_activities)])
         _surface_notice(mano_dir)
         _encode_renderer_output(result_path, video_path,
                                 camera_path if camera is not None else None,
@@ -420,7 +447,7 @@ def _world_up_argument(world_up):
 
 
 def render_video_result(result, video, output, width=None, height=None, camera=None, fps=None,
-                        mano_dir=None, world_up=None, layout="three-pane", labels=None):
+                        mano_dir=None, world_up=None, layout="three-pane", labels=None, activities=None):
     """Render a downloaded result against the exact video the job consumed.
 
     Supported results are the DAG ``ego.annotation.product_json.v3`` document
@@ -455,12 +482,15 @@ def render_video_result(result, video, output, width=None, height=None, camera=N
         destination = Path(output).expanduser().resolve()
         camera_path = Path(camera).expanduser().resolve() if camera is not None else None
         labels_path = Path(labels).expanduser().resolve() if labels is not None else None
+        activities_path = Path(activities).expanduser().resolve() if activities is not None else None
         world_up_flag = _world_up_argument(world_up)
         protected = [result_path, video_path]
         if camera_path is not None:
             protected.append(camera_path)
         if labels_path is not None:
             protected.append(labels_path)
+        if activities_path is not None:
+            protected.append(activities_path)
         _refuse_collision(destination, protected)
         document = _read_object(result_path, "result")
         schema = _result_schema(document)
@@ -500,6 +530,10 @@ def render_video_result(result, video, output, width=None, height=None, camera=N
         extra.extend(layout_flag)
         if labels_path is not None:
             extra.extend(["--labels", str(_prepare_labels(labels_path, video_path))])
+        resolved_activities = _resolve_activities_argument(activities_path, labels_path)
+        if resolved_activities is not None:
+            _refuse_collision(destination, [resolved_activities])
+            extra.extend(["--activities", str(resolved_activities)])
         prepared = result_path
         if schema == DAG_SCHEMA and assets is None:
             _surface_notice(assets)

@@ -88,7 +88,7 @@ def test_cli_version_flags(capsys):
             cli.main([flag])
         assert exc.value.code == 0
         out = capsys.readouterr().out.strip()
-        assert out == f"ego-anno {ego_anno.__version__}" == "ego-anno 0.9.1"
+        assert out == f"anneal {ego_anno.__version__}" == "anneal 0.9.2"
 
 
 def test_cli_normalize_flags_and_mutual_exclusion(monkeypatch):
@@ -790,15 +790,16 @@ def _two_zone_window_doc(num_frames: int = 45, switch_frame: int = 23) -> dict:
 
 
 def _green_hand_pixel_count(region) -> int:
-    # Left hand color in BGR is (90, 225, 70): strong green channel relative to R and B
-    return int(((region[:, :, 1].astype(int) - region[:, :, 0].astype(int) > 50)
-                & (region[:, :, 1].astype(int) - region[:, :, 2].astype(int) > 50)).sum())
+    # Gallery left hand color #38BDF8 in BGR is (248, 189, 56): strong blue & green relative to red.
+    return int(((region[:, :, 0].astype(int) - region[:, :, 2].astype(int) > 100)
+                & (region[:, :, 1].astype(int) - region[:, :, 2].astype(int) > 60)).sum())
 
 
 def _caption_green_x_extent(frame, band_height: int) -> int:
-    band = frame[-band_height:, :, :]
-    # AR caption text in BGR is (120, 240, 160): green > 180 and green > blue + 40
-    mask = (band[:, :, 1] > 180) & (band[:, :, 1].astype(int) - band[:, :, 0].astype(int) > 40)
+    # Inspect the top caption text rows (above the bottom progress bar & timecode).
+    band = frame[-band_height + 4:-band_height + 80, :, :]
+    # Gallery caption body text #DBE4F3 in BGR is (243, 228, 219) over #0D1421 (33, 20, 13).
+    mask = (band[:, :, 0] > 140) & (band[:, :, 1] > 130) & (band[:, :, 2] > 120)
     xs = mask.nonzero()[1]
     return int(xs.max()) if len(xs) else 0
 
@@ -841,7 +842,8 @@ def test_render_timestamp_aligned_exact_pose_and_caption_switching(tmp_path):
 
     def _pose_quadrants(frm):
         left_pane = frm[:pane_h, :pane_w]
-        tl = _green_hand_pixel_count(left_pane[:pane_h // 2, :pane_w // 2])
+        # Skip the top-left header pill (y < 34) which carries the L/R legend dot.
+        tl = _green_hand_pixel_count(left_pane[34:pane_h // 2, :pane_w // 2])
         br = _green_hand_pixel_count(left_pane[pane_h // 2:, pane_w // 2:])
         return tl, br
 
@@ -971,7 +973,7 @@ def test_render_vfr_average_15fps_rejected_strict_and_accurate_timeline_nonstric
     def _pose_quadrants(frm):
         left_pane = frm[:pane_h, :pane_w]
         return (
-            _green_hand_pixel_count(left_pane[:pane_h // 2, :pane_w // 2]),
+            _green_hand_pixel_count(left_pane[34:pane_h // 2, :pane_w // 2]),
             _green_hand_pixel_count(left_pane[pane_h // 2:, pane_w // 2:]),
         )
 

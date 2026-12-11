@@ -21,6 +21,7 @@ import math
 import os
 import pickle
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import tempfile
@@ -43,12 +44,18 @@ HAND_EDGES = (
     (0, 13), (13, 14), (14, 15), (15, 16),
     (0, 17), (17, 18), (18, 19), (19, 20),
 )
-# RRD constants are RGB; OpenCV rasterizes them as BGR.
-HAND_COLORS = ((90, 225, 70), (40, 205, 255))  # left green, right yellow
-KEYPOINT_COLOR = (40, 40, 255)                 # RRD KEYPOINT_RGBA red
-SKIN_COLOR = (160, 205, 240)                   # RRD SKIN_RGBA [240, 205, 160]
-CAMERA_COLOR = (22, 25, 28)                   # near-black cinema camera (BGR)
-TRAIL_COLOR = (255, 180, 60)                   # RRD TRAIL_RGBA [60, 180, 255]
+# Exact official website Gallery palette (RGB -> OpenCV BGR).
+# Left hand #38BDF8 -> (248, 189, 56); Right hand #F59E0B -> (11, 158, 245).
+HAND_COLORS = ((248, 189, 56), (11, 158, 245))
+HALO_COLOR = (30, 15, 8)                       # Gallery rgba(8, 15, 30) halo (BGR)
+KEYPOINT_COLOR = (255, 255, 255)               # Crisp white joint dots
+SKIN_COLOR = (248, 189, 56)                    # Legacy symbol alias (left hand color)
+CAMERA_COLOR = (255, 217, 199)                 # Gallery #C7D9FF frustum front/struts (BGR)
+CAMERA_REAR_COLOR = (194, 153, 125)            # Gallery #7D99C2 softer frustum rear (BGR)
+CAMERA_FACE_COLOR = (138, 90, 56)              # Gallery #385A8A translucent frustum tint (BGR)
+CAMERA_OPTICAL_COLOR = (255, 236, 226)         # Gallery #E2ECFF optical center dot (BGR)
+SHADOW_COLOR = (8, 5, 3)                       # Soft dark-slate floor contact shadow (BGR)
+TRAIL_COLOR = (255, 170, 132)                  # Gallery #84AAFF trajectory path (BGR)
 # Observer geometry relative to the smoothed horizontal heading: behind it,
 # swung to one side by _EYE_AZIMUTH, raised _EYE_ELEVATION above the
 # horizontal plane through the anchor (both in degrees, measured against the
@@ -65,17 +72,65 @@ _OBSERVER_MAX_SPEED = 0.6
 # pin world-up: a typical measured value for head-mounted tabletop recordings.
 _FALLBACK_HEAD_PITCH_DEG = 22.0
 _FLOOR_DROP_M = 0.75
-GRID_COLOR = (91, 89, 83)                     # sampled bright grid core, BGR
-# Rerun's spatial viewport is a dark blue-green shaded floor rather than the
-# neutral gray used by the old overlay.  Corners are sampled from the target
-# view (stored here as BGR because OpenCV owns the raster).
-BG = (24, 52, 24)
+GRID_COLOR = (139, 101, 75)                    # Gallery #4B658B floor grid lines (BGR)
+GRID_CENTER_COLOR = (173, 133, 105)            # Gallery #6985AD center grid axes (BGR)
+# Gallery dark slate-blue spatial viewport (#18263C top -> #141F32 mid -> #0E1626 bottom).
+BG = (50, 31, 20)                              # #141F32 (BGR)
 _SPATIAL_BG_CORNERS = np.asarray((
-    ((16, 45, 30), (29, 44, 16)),
-    ((20, 56, 32), (34, 55, 22)),
+    ((60, 38, 24), (58, 37, 23)),              # top: #18263C
+    ((38, 22, 14), (36, 21, 14)),              # bottom: #0E1626
 ), dtype=np.float64)
+DIVIDER_COLOR = (74, 50, 37)                   # #25324A crisp pane/band border (BGR)
+BAND_BG_COLOR = (33, 20, 13)                   # #0D1421 caption & pill surface (BGR)
+ACTIVITY_PILL_BG = (194, 95, 30)               # #1E5FC2 Gallery primary blue pill (BGR)
+TEXT_PRIMARY = (250, 242, 237)                 # #EDF2FA crisp ink (BGR)
+TEXT_BODY = (243, 228, 219)                    # #DBE4F3 body text (BGR)
+TEXT_MUTED = (182, 155, 139)                   # #8B9BB6 subtle metadata (BGR)
+PROGRESS_TRACK = (53, 34, 24)                  # #182235 timeline track (BGR)
+PROGRESS_FILL = (247, 142, 79)                 # #4F8EF7 timeline progress (BGR)
+# Gallery dark-theme segmented timeline palette (AnnotationViewer.module.css [data-theme='dark']).
+TIMELINE_DIVIDER_COLOR = (64, 41, 28)          # #1C2940 subtle inner band divider (BGR)
+SEG_SUBTASK_BG = (96, 58, 36)                  # rgba(79, 142, 247, 0.22) over #182235 (BGR)
+SEG_SUBTASK_FG = (245, 213, 194)               # #C2D5F5 inactive subtask/activity text (BGR)
+SEG_SUBTASK_ACTIVE_BG = (194, 95, 30)          # #1E5FC2 active subtask/activity fill (BGR)
+SEG_SUBTASK_ACTIVE_BORDER = (247, 142, 79)     # #4F8EF7 active subtask/activity border (BGR)
+SEG_LEFT_BG = (92, 65, 30)                     # rgba(56, 189, 248, 0.20) over #182235 (BGR)
+SEG_LEFT_FG = (247, 219, 154)                  # #9ADBF7 inactive left text (BGR)
+SEG_LEFT_ACTIVE_BG = (141, 104, 38)            # rgba(56, 189, 248, 0.45) over #182235 (BGR)
+SEG_LEFT_ACTIVE_BORDER = (210, 159, 49)        # #38BDF898 active left border (BGR)
+SEG_RIGHT_BG = (45, 59, 68)                    # rgba(245, 158, 11, 0.20) over #182235 (BGR)
+SEG_RIGHT_FG = (132, 206, 246)                 # #F6CE84 inactive right text (BGR)
+SEG_RIGHT_ACTIVE_BG = (34, 90, 123)            # rgba(245, 158, 11, 0.45) over #182235 (BGR)
+SEG_RIGHT_ACTIVE_BORDER = (38, 135, 185)       # #E5A22B94 active right border (BGR)
+SEG_ACTIVE_FG = (255, 255, 255)                # #FFFFFF active segment text (BGR)
+PLAYHEAD_COLOR = (247, 142, 79)                # #4F8EF7 Gallery playhead needle (BGR)
+PLAYHEAD_CORE = (250, 242, 237)                # #EDF2FA crisp playhead center highlight (BGR)
 AXIS_COLORS = {(0, 5): (50, 70, 235), (0, 6): (50, 220, 90), (0, 7): (235, 100, 55)}
-OUTLINE = (3, 3, 3)
+OUTLINE = HALO_COLOR
+PALM_RING = (0, 1, 5, 9, 13, 17)
+
+# Compact Gallery camera frustum geometry (~0.75x scale, metres, camera RDF frame).
+_FRUSTUM_CORNERS = np.asarray((
+    (-0.020, -0.015, 0.020), (0.020, -0.015, 0.020),
+    (0.020, 0.015, 0.020), (-0.020, 0.015, 0.020),
+    (-0.065, -0.048, 0.112), (0.065, -0.048, 0.112),
+    (0.065, 0.048, 0.112), (-0.065, 0.048, 0.112),
+), dtype=np.float64)
+_FRUSTUM_REAR_EDGES = ((0, 1), (1, 2), (2, 3), (3, 0))
+_FRUSTUM_FRONT_EDGES = ((4, 5), (5, 6), (6, 7), (7, 4), (0, 4), (1, 5), (2, 6), (3, 7))
+_FRUSTUM_EDGES = _FRUSTUM_REAR_EDGES + _FRUSTUM_FRONT_EDGES
+_FRUSTUM_FACES = np.asarray((
+    (0, 1, 5), (0, 5, 4),
+    (1, 2, 6), (1, 6, 5),
+    (2, 3, 7), (2, 7, 6),
+    (3, 0, 4), (3, 4, 7),
+    (0, 3, 2), (0, 2, 1),
+), dtype=np.int32)
+_FRUSTUM_SUBDIVS = 10
+_FONT_CACHE: dict[tuple[int, bool, bool], object] = {}
+_LR_PATTERN = re.compile(r"^L:\s*(.+?)(?:,\s*|\s+\|\s+|\s*;\s*)R:\s*(.+)$")
+_L_ONLY_PATTERN = re.compile(r"^L:\s*(.+)$")
+_R_ONLY_PATTERN = re.compile(r"^R:\s*(.+)$")
 
 # MANO's 16 kinematic joints mapped to the JSON/OpenPose-style 21-joint order.
 MANO16_TO_JSON21 = np.asarray((0, 5, 6, 7, 9, 10, 11, 17, 18, 19, 13, 14, 15, 1, 2, 3), dtype=np.int64)
@@ -420,12 +475,141 @@ def _project_view(points: np.ndarray, view: dict[str, np.ndarray | float], dims:
     return pixels, depth, valid, xyz
 
 
-def _draw_mesh_pixels(canvas: np.ndarray, pixels: np.ndarray, view_xyz: np.ndarray, faces: np.ndarray,
-                      color: tuple[int, int, int], alpha: float = 0.55, edges: bool = True) -> int:
-    """Draw a depth-ordered mesh body.
+def _shade_mesh_triangles(xyz: np.ndarray, selected: np.ndarray, color: tuple[int, int, int],
+                          y_up: bool = True) -> np.ndarray:
+    """Gallery-aligned HemisphereLight(0xd9eeff, 0x263348) + DirectionalLight shading.
 
-    `alpha=1` gives an opaque surface. `edges=True` restores the previous
-    pipeline-style dark triangle-edge overlay used by the source pane.
+    Uses a single batched ``np.clip`` call across all triangles.
+    """
+    normals = np.cross(xyz[selected[:, 1]] - xyz[selected[:, 0]], xyz[selected[:, 2]] - xyz[selected[:, 0]])
+    normal_norm = np.linalg.norm(normals, axis=1, keepdims=True)
+    n = normals / np.maximum(normal_norm, 1e-8)
+    # Orient double-sided normals toward the viewer (-z in view/camera coordinates).
+    n = np.where(n[:, 2:3] > 0.0, -n, n)
+    ny = n[:, 1:2] if y_up else -n[:, 1:2]
+    hemi = 0.5 * (ny + 1.0)
+    sky_bgr = np.asarray((1.00, 0.96, 0.90), dtype=np.float64)
+    ground_bgr = np.asarray((0.46, 0.36, 0.30), dtype=np.float64)
+    hemi_light = (1.0 - hemi) * ground_bgr + hemi * sky_bgr
+
+    key_dir = np.asarray((0.32, 0.55, -0.77), dtype=np.float64)
+    key_dir /= np.linalg.norm(key_dir)
+    fill_dir = np.asarray((-0.45, -0.18, -0.87), dtype=np.float64)
+    fill_dir /= np.linalg.norm(fill_dir)
+    n_up = np.column_stack((n[:, 0], ny[:, 0], n[:, 2]))
+    ndotl = np.maximum(n_up @ key_dir, 0.0)[:, None]
+    ndotl2 = np.maximum(n_up @ fill_dir, 0.0)[:, None]
+
+    half_vec = key_dir + np.asarray((0.0, 0.0, -1.0), dtype=np.float64)
+    half_vec /= np.linalg.norm(half_vec)
+    spec = (np.maximum(n_up @ half_vec, 0.0) ** 12)[:, None] * 0.14
+
+    base = np.asarray(color, dtype=np.float64).reshape(1, 3)
+    lit = base * (0.44 * hemi_light + 0.56 * ndotl + 0.14 * ndotl2) + spec * np.asarray((255.0, 245.0, 235.0))
+    return np.clip(lit, 0.0, 255.0).astype(np.int32)
+
+
+def _scale_bgr(color: tuple[int, int, int], factor: float) -> tuple[int, int, int]:
+    return (
+        int(max(0, min(255, round(color[0] * factor)))),
+        int(max(0, min(255, round(color[1] * factor)))),
+        int(max(0, min(255, round(color[2] * factor)))),
+    )
+
+
+def _blend_convex_poly_roi(canvas: np.ndarray, pts: np.ndarray, color: tuple[int, int, int], alpha: float) -> None:
+    """Blend a single convex polygon onto ``canvas`` using only its tight bounding-box ROI."""
+    h, w = canvas.shape[:2]
+    x0 = max(0, int(pts[:, 0].min()) - 1)
+    y0 = max(0, int(pts[:, 1].min()) - 1)
+    x1 = min(w, int(pts[:, 0].max()) + 2)
+    y1 = min(h, int(pts[:, 1].max()) + 2)
+    if x1 <= x0 or y1 <= y0:
+        return
+    roi = canvas[y0:y1, x0:x1]
+    layer = roi.copy()
+    local_pts = pts - np.asarray((x0, y0), dtype=np.int32)
+    cv2.fillConvexPoly(layer, local_pts, color, cv2.LINE_AA)
+    cv2.addWeighted(layer, alpha, roi, 1.0 - alpha, 0.0, roi)
+
+
+def _flush_scene_queue(canvas: np.ndarray, queue: list[tuple[float, int, str, tuple]],
+                       depth_range: tuple[float, float] | None = None) -> None:
+    """Rasterize all 3D primitives in unified back-to-front view-space Z order."""
+    if not queue:
+        return
+    queue.sort(key=lambda item: (-item[0], item[1]))
+    z_lo, z_span = (0.0, 0.0)
+    if depth_range is not None:
+        z_lo = float(depth_range[0])
+        z_span = max(0.0, float(depth_range[1]) - z_lo)
+    for z_val, _, kind, payload in queue:
+        if kind == "tri":
+            pts, color, alpha = payload
+            if alpha >= 0.999:
+                cv2.fillConvexPoly(canvas, pts, color, cv2.LINE_AA)
+            else:
+                _blend_convex_poly_roi(canvas, pts, color, alpha)
+        elif kind == "line":
+            pa, pb, color, thickness, cue = payload
+            if cue and z_span > 1e-4:
+                t = max(0.0, min(1.0, (z_val - z_lo) / z_span))
+                color = _scale_bgr(color, 1.04 - 0.18 * t)
+            cv2.line(canvas, pa, pb, color, thickness, cv2.LINE_AA)
+        elif kind == "dot":
+            center, radius, color = payload
+            cv2.circle(canvas, center, radius, color, -1, cv2.LINE_AA)
+
+
+def _draw_floor_shadows(canvas: np.ndarray, floor: dict[str, np.ndarray], view: dict[str, np.ndarray | float],
+                        targets: list[tuple[np.ndarray, float, tuple[int, int, int]]]) -> None:
+    """Project subtle perspective-correct contact shadows, floor rings, and faint plumb lines."""
+    origin = np.asarray(floor["origin"], dtype=np.float64)
+    up = np.asarray(floor["up"], dtype=np.float64)
+    h1 = np.asarray(floor["h1"], dtype=np.float64)
+    h2 = np.asarray(floor["h2"], dtype=np.float64)
+    angles = np.linspace(0.0, 2.0 * math.pi, 24, endpoint=False)
+    cos_a = np.cos(angles)[:, None]
+    sin_a = np.sin(angles)[:, None]
+    dims = (canvas.shape[1], canvas.shape[0])
+    ring_layer = canvas.copy()
+    line_layer = canvas.copy()
+    has_rings = False
+    has_lines = False
+    for world_pt, radius, tint_bgr in targets:
+        if world_pt is None or not np.isfinite(world_pt).all():
+            continue
+        height_above = float(np.dot(world_pt - origin, up))
+        if not np.isfinite(height_above):
+            continue
+        shadow_center = world_pt - up * height_above
+        ring = shadow_center + radius * (cos_a * h1 + sin_a * h2)
+        pixels, _, valid, _ = _project_view(ring, view, dims)
+        if valid.all():
+            pts = np.rint(pixels).astype(np.int32)
+            _blend_convex_poly_roi(canvas, pts, SHADOW_COLOR, 0.40)
+            cv2.polylines(ring_layer, [pts], True, tint_bgr, 1, cv2.LINE_AA)
+            has_rings = True
+        drop_px, _, drop_ok, _ = _project_view(np.vstack((shadow_center, world_pt)), view, dims)
+        if drop_ok.all():
+            p0 = tuple(np.rint(drop_px[0]).astype(int))
+            p1 = tuple(np.rint(drop_px[1]).astype(int))
+            cv2.line(line_layer, p0, p1, tint_bgr, 1, cv2.LINE_AA)
+            has_lines = True
+    if has_rings:
+        cv2.addWeighted(ring_layer, 0.28, canvas, 0.72, 0.0, canvas)
+    if has_lines:
+        cv2.addWeighted(line_layer, 0.16, canvas, 0.84, 0.0, canvas)
+
+
+def _draw_mesh_pixels(canvas: np.ndarray, pixels: np.ndarray, view_xyz: np.ndarray, faces: np.ndarray,
+                      color: tuple[int, int, int], alpha: float = 0.55, edges: bool = False,
+                      y_up: bool = True, queue: list[tuple[float, int, str, tuple]] | None = None) -> int:
+    """Draw a depth-ordered shaded mesh body using Gallery hemisphere + key lighting.
+
+    ``alpha=1`` gives an opaque surface without copying the canvas when ``edges=False``.
+    When ``queue`` is provided, triangles are appended to the unified Z-depth queue
+    for interleaved occlusion against other 3D objects.
     """
     height, width = canvas.shape[:2]
     pixels = np.asarray(pixels, dtype=np.float64)
@@ -449,26 +633,28 @@ def _draw_mesh_pixels(canvas: np.ndarray, pixels: np.ndarray, view_xyz: np.ndarr
     triangle_depth = xyz[selected, 2].mean(axis=1)
     order = np.argsort(triangle_depth)[::-1]
     selected = selected[order]
-    normals = np.cross(xyz[selected[:, 1]] - xyz[selected[:, 0]], xyz[selected[:, 2]] - xyz[selected[:, 0]])
-    normal_norm = np.linalg.norm(normals, axis=1)
-    facing = np.abs(normals[:, 2]) / np.maximum(normal_norm, 1e-8)
-    shades = 0.58 + 0.42 * facing
-    # Shade and round the entire mesh once, not three numpy scalar clips and
-    # one array allocation per triangle. Keep the same depth/painter order.
+    triangle_depth = triangle_depth[order]
     triangles = np.rint(pixels[selected]).astype(np.int32)
-    colors = np.clip(shades[:, None] * np.asarray(color, dtype=np.float64), 0, 255).astype(np.int32)
+    colors = _shade_mesh_triangles(xyz, selected, color, y_up=y_up)
+    if queue is not None:
+        drawn = 0
+        for depth, triangle, shaded in zip(triangle_depth, triangles, colors):
+            if abs(float(cv2.contourArea(triangle))) < 0.15:
+                continue
+            queue.append((float(depth), 0, "tri", (triangle, (int(shaded[0]), int(shaded[1]), int(shaded[2])), float(alpha))))
+            drawn += 1
+        return drawn
     opaque = alpha >= 0.999
     mesh_layer = canvas if opaque else canvas.copy()
-    # Edges must start from the original canvas even for opaque surfaces.
     edge_layer = canvas.copy() if edges else None
     drawn = 0
     for triangle, shaded in zip(triangles, colors):
         area = abs(float(cv2.contourArea(triangle)))
         if area < 0.15:
             continue
-        cv2.fillConvexPoly(mesh_layer, triangle, tuple(int(channel) for channel in shaded), cv2.LINE_AA)
+        cv2.fillConvexPoly(mesh_layer, triangle, (int(shaded[0]), int(shaded[1]), int(shaded[2])), cv2.LINE_AA)
         if edges:
-            cv2.polylines(edge_layer, [triangle], True, (3, 3, 3), 1, cv2.LINE_AA)
+            cv2.polylines(edge_layer, [triangle], True, HALO_COLOR, 1, cv2.LINE_AA)
         drawn += 1
     if drawn:
         if not opaque:
@@ -478,8 +664,28 @@ def _draw_mesh_pixels(canvas: np.ndarray, pixels: np.ndarray, view_xyz: np.ndarr
     return drawn
 
 
-def _draw_source_skeleton(canvas: np.ndarray, joints_px: np.ndarray, color: tuple[int, int, int]) -> None:
+def _draw_source_skeleton(canvas: np.ndarray, joints_px: np.ndarray, color: tuple[int, int, int],
+                          *, draw_palm: bool = False) -> None:
+    """Draw Gallery 21-joint hand skeleton in 3 clean passes (optional palm fill -> halos -> bones -> white dots)."""
     height, width = canvas.shape[:2]
+    if draw_palm:
+        palm = joints_px[list(PALM_RING)]
+        if np.isfinite(palm).all():
+            in_bounds = (
+                (palm[:, 0] >= -80) & (palm[:, 0] <= width + 80)
+                & (palm[:, 1] >= -80) & (palm[:, 1] <= height + 80)
+            )
+            if in_bounds.all():
+                palm_pts = np.rint(palm).astype(np.int32)
+                hull = cv2.convexHull(palm_pts).reshape(-1, 2)
+                if len(hull) >= 3 and abs(float(cv2.contourArea(hull))) >= 1.0:
+                    _blend_convex_poly_roi(canvas, hull, color, 0.28)
+    unit = max(1.2, min(width, height) / 520.0)
+    halo_w = max(3, int(round(unit * 3.4)))
+    bone_w = max(2, int(round(unit * 1.8)))
+    dot_halo = max(3, int(round(unit * 2.1)))
+    dot_core = max(2, int(round(unit * 1.25)))
+    segments: list[tuple[tuple[int, int], tuple[int, int]]] = []
     for a, b in HAND_EDGES:
         pa, pb = joints_px[a], joints_px[b]
         if not (np.isfinite(pa).all() and np.isfinite(pb).all()):
@@ -487,44 +693,155 @@ def _draw_source_skeleton(canvas: np.ndarray, joints_px: np.ndarray, color: tupl
         xa, ya = int(round(float(pa[0]))), int(round(float(pa[1])))
         xb, yb = int(round(float(pb[0]))), int(round(float(pb[1])))
         if -80 <= xa <= width + 80 and -80 <= xb <= width + 80 and -80 <= ya <= height + 80 and -80 <= yb <= height + 80:
-            cv2.line(canvas, (xa, ya), (xb, yb), OUTLINE, 5, cv2.LINE_AA)
-            cv2.line(canvas, (xa, ya), (xb, yb), color, 3, cv2.LINE_AA)
+            segments.append(((xa, ya), (xb, yb)))
+    pts: list[tuple[int, int]] = []
     for point in joints_px:
         if not np.isfinite(point).all():
             continue
         x, y = int(round(float(point[0]))), int(round(float(point[1])))
         if 0 <= x < width and 0 <= y < height:
-            cv2.circle(canvas, (x, y), 4, OUTLINE, -1, cv2.LINE_AA)
-            cv2.circle(canvas, (x, y), 2, color, -1, cv2.LINE_AA)
+            pts.append((x, y))
+    for pa, pb in segments:
+        cv2.line(canvas, pa, pb, HALO_COLOR, halo_w, cv2.LINE_AA)
+    for pa, pb in segments:
+        cv2.line(canvas, pa, pb, color, bone_w, cv2.LINE_AA)
+    for pt in pts:
+        cv2.circle(canvas, pt, dot_halo, HALO_COLOR, -1, cv2.LINE_AA)
+    for pt in pts:
+        cv2.circle(canvas, pt, dot_core, KEYPOINT_COLOR, -1, cv2.LINE_AA)
 
 
 def _draw_view_line(canvas: np.ndarray, world_points: np.ndarray, view: dict[str, np.ndarray | float],
-                    color: tuple[int, int, int], thickness: int = 1) -> None:
-    pixels, _, valid, _ = _project_view(world_points, view, (canvas.shape[1], canvas.shape[0]))
+                    color: tuple[int, int, int], thickness: int = 2,
+                    queue: list[tuple[float, int, str, tuple]] | None = None,
+                    depth_cue: bool = False) -> None:
+    pixels, depth, valid, _ = _project_view(world_points, view, (canvas.shape[1], canvas.shape[0]))
     for index in range(len(pixels) - 1):
         if not (valid[index] and valid[index + 1]):
             continue
         a = tuple(np.rint(pixels[index]).astype(int))
         b = tuple(np.rint(pixels[index + 1]).astype(int))
-        cv2.line(canvas, a, b, color, thickness, cv2.LINE_AA)
+        if queue is not None:
+            z_mid = 0.5 * (float(depth[index]) + float(depth[index + 1]))
+            queue.append((z_mid, 1, "line", (a, b, color, thickness, depth_cue)))
+        else:
+            cv2.line(canvas, a, b, color, thickness, cv2.LINE_AA)
 
 
 def _draw_world_skeleton(canvas: np.ndarray, joints_world: np.ndarray, view: dict[str, np.ndarray | float],
-                         color: tuple[int, int, int]) -> None:
-    pixels, _, valid, _ = _project_view(joints_world, view, (canvas.shape[1], canvas.shape[0]))
+                         color: tuple[int, int, int], *, draw_palm: bool = False,
+                         queue: list[tuple[float, int, str, tuple]] | None = None) -> None:
+    """Draw Gallery 21-joint 3D hand skeleton in 3 clean passes (halos -> bones -> white dots).
+
+    When ``queue`` is supplied, primitives use a small surface bias (``-0.020..-0.024m``)
+    so each hand's skeleton sits cleanly over its own MANO mesh while still being
+    occluded by any object genuinely closer to the observer.
+    """
+    pixels, depth, valid, _ = _project_view(joints_world, view, (canvas.shape[1], canvas.shape[0]))
+    bone_w = 3 if draw_palm else 2
+    halo_w = bone_w + 2
+    if queue is not None:
+        if draw_palm and all(valid[idx] for idx in PALM_RING):
+            palm_pts = np.rint(pixels[list(PALM_RING)]).astype(np.int32)
+            palm_z = float(depth[list(PALM_RING)].mean()) + 0.004
+            queue.append((palm_z, 0, "tri", (palm_pts, color, 0.36)))
+        for a, b in HAND_EDGES:
+            if not (valid[a] and valid[b]):
+                continue
+            pa = tuple(np.rint(pixels[a]).astype(int))
+            pb = tuple(np.rint(pixels[b]).astype(int))
+            z_mid = 0.5 * (float(depth[a]) + float(depth[b]))
+            queue.append((z_mid - 0.020, 1, "line", (pa, pb, HALO_COLOR, halo_w, False)))
+            queue.append((z_mid - 0.022, 3, "line", (pa, pb, color, bone_w, False)))
+        for idx in range(len(pixels)):
+            if not valid[idx]:
+                continue
+            pt = tuple(np.rint(pixels[idx]).astype(int))
+            zj = float(depth[idx])
+            queue.append((zj - 0.0205, 2, "dot", (pt, 3, HALO_COLOR)))
+            queue.append((zj - 0.0225, 4, "dot", (pt, 2, color)))
+            queue.append((zj - 0.0240, 5, "dot", (pt, 1, KEYPOINT_COLOR)))
+        return
+
+    if draw_palm and all(valid[idx] for idx in PALM_RING):
+        poly = np.rint(pixels[list(PALM_RING)]).astype(np.int32)
+        _blend_convex_poly_roi(canvas, poly, color, 0.36)
+    segments: list[tuple[tuple[int, int], tuple[int, int]]] = []
     for a, b in HAND_EDGES:
-        if not (valid[a] and valid[b]):
+        if valid[a] and valid[b]:
+            segments.append((tuple(np.rint(pixels[a]).astype(int)), tuple(np.rint(pixels[b]).astype(int))))
+    pts = [tuple(np.rint(pixels[idx]).astype(int)) for idx in range(len(pixels)) if valid[idx]]
+    for pa, pb in segments:
+        cv2.line(canvas, pa, pb, HALO_COLOR, halo_w, cv2.LINE_AA)
+    for pt in pts:
+        cv2.circle(canvas, pt, 3, HALO_COLOR, -1, cv2.LINE_AA)
+    for pa, pb in segments:
+        cv2.line(canvas, pa, pb, color, bone_w, cv2.LINE_AA)
+    for pt in pts:
+        cv2.circle(canvas, pt, 2, color, -1, cv2.LINE_AA)
+    for pt in pts:
+        cv2.circle(canvas, pt, 1, KEYPOINT_COLOR, -1, cv2.LINE_AA)
+
+
+def _camera_frustum_hull() -> np.ndarray:
+    """Camera origin + compact Gallery frustum corners in camera RDF coordinates."""
+    return np.vstack((np.zeros((1, 3), dtype=np.float64), _FRUSTUM_CORNERS))
+
+
+def _draw_camera_frustum(canvas: np.ndarray, pose: np.ndarray, view: dict[str, np.ndarray | float],
+                         queue: list[tuple[float, int, str, tuple]] | None = None) -> None:
+    """Draw Gallery camera frustum with translucent faces, subdivided depth-sorted edges, and optical dot."""
+    rotation = np.asarray(pose[:3, :3], dtype=np.float64)
+    center = np.asarray(pose[:3, 3], dtype=np.float64)
+    corners_world = (rotation @ _FRUSTUM_CORNERS.T).T + center
+    dims = (canvas.shape[1], canvas.shape[0])
+    target_queue = queue if queue is not None else []
+    pixels, depth, valid, xyz = _project_view(corners_world, view, dims)
+
+    # Translucent #385A8A side & rear frustum faces (front lens aperture remains open).
+    for tri_idx in _FRUSTUM_FACES:
+        if not valid[tri_idx].all():
             continue
-        pa = tuple(np.rint(pixels[a]).astype(int))
-        pb = tuple(np.rint(pixels[b]).astype(int))
-        cv2.line(canvas, pa, pb, OUTLINE, 5, cv2.LINE_AA)
-        cv2.line(canvas, pa, pb, color, 3, cv2.LINE_AA)
-    # RRD uses red keypoint dots independently of the left/right skeleton hue.
-    for index, point in enumerate(pixels):
-        if valid[index]:
-            p = tuple(np.rint(point).astype(int))
-            cv2.circle(canvas, p, 4, OUTLINE, -1, cv2.LINE_AA)
-            cv2.circle(canvas, p, 2, KEYPOINT_COLOR, -1, cv2.LINE_AA)
+        pts = np.rint(pixels[tri_idx]).astype(np.int32)
+        if abs(float(cv2.contourArea(pts))) < 0.15:
+            continue
+        n = np.cross(xyz[tri_idx[1]] - xyz[tri_idx[0]], xyz[tri_idx[2]] - xyz[tri_idx[0]])
+        n_norm = float(np.linalg.norm(n))
+        facing = abs(float(n[2])) / max(n_norm, 1e-8)
+        face_col = _scale_bgr(CAMERA_FACE_COLOR, 0.78 + 0.36 * facing)
+        z_tri = float(depth[tri_idx].mean())
+        target_queue.append((z_tri, 0, "tri", (pts, face_col, 0.16)))
+
+    # Subdivided edges (10 segments/edge) so closer hands cleanly clip occluded edge portions.
+    front_th = 2 if dims[0] >= 420 else 1
+    ts = np.linspace(0.0, 1.0, _FRUSTUM_SUBDIVS + 1)[:, None]
+    for edges_group, edge_col, edge_th in (
+        (_FRUSTUM_REAR_EDGES, CAMERA_REAR_COLOR, 1),
+        (_FRUSTUM_FRONT_EDGES, CAMERA_COLOR, front_th),
+    ):
+        for a, b in edges_group:
+            seg_world = corners_world[a] * (1.0 - ts) + corners_world[b] * ts
+            seg_px, seg_z, seg_ok, _ = _project_view(seg_world, view, dims)
+            for k in range(_FRUSTUM_SUBDIVS):
+                if not (seg_ok[k] and seg_ok[k + 1]):
+                    continue
+                pa = tuple(np.rint(seg_px[k]).astype(int))
+                pb = tuple(np.rint(seg_px[k + 1]).astype(int))
+                z_mid = 0.5 * (float(seg_z[k]) + float(seg_z[k + 1])) - 0.002
+                target_queue.append((z_mid, 2, "line", (pa, pb, edge_col, edge_th, True)))
+
+    # Crisp optical center dot at camera origin + short forward gaze tick.
+    gaze_pts = np.vstack((center, center + rotation[:, 2] * 0.036))
+    g_px, g_z, g_ok, _ = _project_view(gaze_pts, view, dims)
+    if g_ok[0]:
+        c_pt = tuple(np.rint(g_px[0]).astype(int))
+        target_queue.append((float(g_z[0]) - 0.003, 3, "dot", (c_pt, 3, CAMERA_OPTICAL_COLOR)))
+        if g_ok[1]:
+            g_pt = tuple(np.rint(g_px[1]).astype(int))
+            target_queue.append((0.5 * (float(g_z[0]) + float(g_z[1])) - 0.0025, 2, "line", (c_pt, g_pt, CAMERA_COLOR, 1, False)))
+
+    if queue is None:
+        _flush_scene_queue(canvas, target_queue)
 
 
 def _build_cinema_camera(s: float = 0.07) -> tuple[np.ndarray, np.ndarray]:
@@ -1069,7 +1386,7 @@ def _single_pose_view(pose: np.ndarray, frame_joints: list[np.ndarray], cam_vert
 
 
 def _spatial_background(width: int, height: int) -> np.ndarray:
-    """Build the sampled dark blue-green spatial-view background in BGR."""
+    """Build the Gallery dark slate-blue spatial-view background (#18263C -> #0E1626, BGR)."""
     x = np.linspace(0.0, 1.0, max(width, 1), dtype=np.float64)[None, :, None]
     y = np.linspace(0.0, 1.0, max(height, 1), dtype=np.float64)[:, None, None]
     top = (1.0 - x) * _SPATIAL_BG_CORNERS[0, 0] + x * _SPATIAL_BG_CORNERS[0, 1]
@@ -1079,33 +1396,35 @@ def _spatial_background(width: int, height: int) -> np.ndarray:
 
 def _draw_floor_grid(canvas: np.ndarray, floor: dict[str, np.ndarray],
                      view: dict[str, np.ndarray | float]) -> None:
-    """Rasterize the RRD-style faint ground grid on the level floor plane.
+    """Rasterize the subtle Gallery GridHelper horizontal floor grid on the level floor plane.
 
-    The product world is the first camera frame, which is tilted by whatever
-    the head was doing at frame 1, so a grid on a world-axis plane leans. The
-    grid lives instead on the plane perpendicular to the estimated world-up,
-    _FLOOR_DROP_M below the lowest camera/hand point, with its lines aligned to
-    the clip's mean heading.
+    The grid lives on the plane perpendicular to the estimated world-up,
+    _FLOOR_DROP_M below the lowest camera/hand point, aligned to the clip's mean
+    heading, blended softly (~24% opacity) against the #141F32 dark slate background.
     """
     origin = np.asarray(floor["origin"], dtype=np.float64)
     h1 = np.asarray(floor["h1"], dtype=np.float64)
     h2 = np.asarray(floor["h2"], dtype=np.float64)
-    grid_lines: list[np.ndarray] = []
-    for offset in np.arange(-2.0, 2.25, 0.5):
-        grid_lines.append(np.asarray((origin + h1 * offset - h2 * 2.0, origin + h1 * offset + h2 * 2.0)))
-        grid_lines.append(np.asarray((origin + h2 * offset - h1 * 2.0, origin + h2 * offset + h1 * 2.0)))
-    # The target view uses a crisp, one-pixel neutral grid; antialiasing keeps
-    # diagonals smooth while retaining the sampled bright line core.
-    alpha = 0.92
-    for points in grid_lines:
-        pixels, _, valid, _ = _project_view(points, view, (canvas.shape[1], canvas.shape[0]))
-        if not valid.all():
-            continue
-        layer = canvas.copy()
-        a = tuple(np.rint(pixels[0]).astype(int))
-        b = tuple(np.rint(pixels[1]).astype(int))
-        cv2.line(layer, a, b, GRID_COLOR, 1, cv2.LINE_AA)
-        cv2.addWeighted(layer, alpha, canvas, 1.0 - alpha, 0.0, canvas)
+    half = 2.0
+    offsets = np.linspace(-half, half, 17)
+    layer = canvas.copy()
+    drawn = False
+    for idx, offset in enumerate(offsets):
+        is_center = idx == len(offsets) // 2
+        color = GRID_CENTER_COLOR if is_center else GRID_COLOR
+        for points in (
+            np.asarray((origin + h1 * offset - h2 * half, origin + h1 * offset + h2 * half)),
+            np.asarray((origin + h2 * offset - h1 * half, origin + h2 * offset + h1 * half)),
+        ):
+            pixels, _, valid, _ = _project_view(points, view, (canvas.shape[1], canvas.shape[0]))
+            if not valid.all():
+                continue
+            a = tuple(np.rint(pixels[0]).astype(int))
+            b = tuple(np.rint(pixels[1]).astype(int))
+            cv2.line(layer, a, b, color, 1, cv2.LINE_AA)
+            drawn = True
+    if drawn:
+        cv2.addWeighted(layer, 0.24, canvas, 0.76, 0.0, canvas)
 
 
 def _resize_to_contain(frame: np.ndarray, width: int, height: int) -> np.ndarray:
@@ -1113,47 +1432,126 @@ def _resize_to_contain(frame: np.ndarray, width: int, height: int) -> np.ndarray
     scale = min(width / max(source_w, 1), height / max(source_h, 1))
     resized_w, resized_h = max(1, int(round(source_w * scale))), max(1, int(round(source_h * scale)))
     resized = cv2.resize(frame, (resized_w, resized_h), interpolation=cv2.INTER_AREA)
-    canvas = np.full((height, width, 3), (18, 20, 23), dtype=np.uint8)
+    canvas = np.full((height, width, 3), BAND_BG_COLOR, dtype=np.uint8)
     x0, y0 = (width - resized_w) // 2, (height - resized_h) // 2
     canvas[y0:y0 + resized_h, x0:x0 + resized_w] = resized
     return canvas
 
 
-def _text_font(size: int):
+def _text_font(size: int, bold: bool = False, cjk: bool = False):
+    """Locate and cache a crisp sans-serif TrueType/OpenType font for PIL text rendering."""
     if ImageFont is None:
         return None
-    candidates = (
-        # Full-coverage CJK+Latin font first: the bundled fonts and
-        # DroidSansFallbackFull are CJK-only subsets whose Latin glyphs render
-        # as tofu boxes in mixed strings; rendered labels are English-only.
-        Path.home() / ".fonts" / "NotoSansCJKsc-Regular.ttf",
-        Path(__file__).resolve().parent / "fonts" / "NotoSansCJK-Regular.ttc",
-        Path(__file__).resolve().parent / "fonts" / "NotoSansCJK-Regular.otf",
-        Path(__file__).resolve().parent / "fonts" / "NotoSansCJK-Regular.ttf",
-        Path("/usr/share/fonts/truetype/droid/DroidSansFallbackFull.ttf"),
-        Path("/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc"),
-        Path("/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.otf"),
-    )
+    key = (int(size), bool(bold), bool(cjk))
+    if key in _FONT_CACHE:
+        return _FONT_CACHE[key]
+    if cjk:
+        if bold:
+            candidates = (
+                Path("/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc"),
+                Path("/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc"),
+                Path.home() / ".fonts" / "NotoSansCJKsc-Regular.ttf",
+                Path("/usr/share/fonts/truetype/droid/DroidSansFallbackFull.ttf"),
+            )
+        else:
+            candidates = (
+                Path("/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc"),
+                Path("/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.otf"),
+                Path.home() / ".fonts" / "NotoSansCJKsc-Regular.ttf",
+                Path("/usr/share/fonts/truetype/droid/DroidSansFallbackFull.ttf"),
+            )
+    elif bold:
+        candidates = (
+            Path("/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf"),
+            Path("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"),
+            Path("/usr/share/fonts/opentype/urw-base35/NimbusSans-Bold.otf"),
+            Path("/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc"),
+            Path("/System/Library/Fonts/Helvetica.ttc"),
+            Path("/Library/Fonts/Arial Bold.ttf"),
+            Path("C:/Windows/Fonts/segoeuib.ttf"),
+            Path("C:/Windows/Fonts/arialbd.ttf"),
+        )
+    else:
+        candidates = (
+            Path("/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf"),
+            Path("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"),
+            Path("/usr/share/fonts/opentype/urw-base35/NimbusSans-Regular.otf"),
+            Path("/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc"),
+            Path("/System/Library/Fonts/Helvetica.ttc"),
+            Path("/Library/Fonts/Arial.ttf"),
+            Path("C:/Windows/Fonts/segoeui.ttf"),
+            Path("C:/Windows/Fonts/arial.ttf"),
+        )
+    font = None
     for candidate in candidates:
         if candidate.is_file():
-            return ImageFont.truetype(str(candidate), size=size)
-    return None
+            try:
+                font = ImageFont.truetype(str(candidate), size=int(size))
+                break
+            except OSError:
+                continue
+    _FONT_CACHE[key] = font
+    return font
+
+
+def _needs_cjk(text: str) -> bool:
+    return any(ord(ch) > 0x2E80 for ch in text)
+
+
+def _draw_rounded_rect(canvas: np.ndarray, x0: int, y0: int, x1: int, y1: int,
+                       radius: int, color: tuple[int, int, int], thickness: int = -1) -> None:
+    r = max(0, min(int(radius), (x1 - x0) // 2, (y1 - y0) // 2))
+    if r <= 1:
+        cv2.rectangle(canvas, (x0, y0), (x1, y1), color, thickness, cv2.LINE_AA)
+        return
+    if thickness < 0:
+        cv2.rectangle(canvas, (x0 + r, y0), (x1 - r, y1), color, -1)
+        cv2.rectangle(canvas, (x0, y0 + r), (x1, y1 - r), color, -1)
+        cv2.circle(canvas, (x0 + r, y0 + r), r, color, -1, cv2.LINE_AA)
+        cv2.circle(canvas, (x1 - r, y0 + r), r, color, -1, cv2.LINE_AA)
+        cv2.circle(canvas, (x0 + r, y1 - r), r, color, -1, cv2.LINE_AA)
+        cv2.circle(canvas, (x1 - r, y1 - r), r, color, -1, cv2.LINE_AA)
+    else:
+        cv2.line(canvas, (x0 + r, y0), (x1 - r, y0), color, thickness, cv2.LINE_AA)
+        cv2.line(canvas, (x0 + r, y1), (x1 - r, y1), color, thickness, cv2.LINE_AA)
+        cv2.line(canvas, (x0, y0 + r), (x0, y1 - r), color, thickness, cv2.LINE_AA)
+        cv2.line(canvas, (x1, y0 + r), (x1, y1 - r), color, thickness, cv2.LINE_AA)
+        cv2.ellipse(canvas, (x0 + r, y0 + r), (r, r), 180, 0, 90, color, thickness, cv2.LINE_AA)
+        cv2.ellipse(canvas, (x1 - r, y0 + r), (r, r), 270, 0, 90, color, thickness, cv2.LINE_AA)
+        cv2.ellipse(canvas, (x1 - r, y1 - r), (r, r), 0, 0, 90, color, thickness, cv2.LINE_AA)
+        cv2.ellipse(canvas, (x0 + r, y1 - r), (r, r), 90, 0, 90, color, thickness, cv2.LINE_AA)
+
+
+def _bgr_to_rgb(color: tuple[int, int, int]) -> tuple[int, int, int]:
+    return (int(color[2]), int(color[1]), int(color[0]))
+
+
+def _format_clock(seconds: float) -> str:
+    t = max(0.0, float(seconds) if np.isfinite(seconds) else 0.0)
+    mins = int(t // 60)
+    secs = int(t % 60)
+    tenths = int(math.floor(t * 10.0)) % 10
+    return f"{mins:02d}:{secs:02d}.{tenths}"
 
 
 def _put_text_mixed(canvas: np.ndarray, text: str, origin: tuple[int, int], size: int,
                     color: tuple[int, int, int], thickness: int = 2) -> None:
-    """Draw Chinese-safe text; fall back to OpenCV only for ASCII-only strings."""
-    if Image is None or ImageDraw is None or not any(ord(ch) > 127 for ch in text):
-        cv2.putText(canvas, text, origin, cv2.FONT_HERSHEY_SIMPLEX, size / 32.0, (0, 0, 0), thickness + 3, cv2.LINE_AA)
-        cv2.putText(canvas, text, origin, cv2.FONT_HERSHEY_SIMPLEX, size / 32.0, color, thickness, cv2.LINE_AA)
+    """Draw anti-aliased text via PIL when available, with OpenCV fallback."""
+    if Image is None or ImageDraw is None:
+        ascii_text = text.replace("·", "|").replace("…", "...")
+        cv2.putText(canvas, ascii_text, origin, cv2.FONT_HERSHEY_SIMPLEX, size / 32.0, HALO_COLOR, thickness + 3, cv2.LINE_AA)
+        cv2.putText(canvas, ascii_text, origin, cv2.FONT_HERSHEY_SIMPLEX, size / 32.0, color, thickness, cv2.LINE_AA)
         return
     font = _text_font(size)
     if font is None:
+        ascii_text = text.replace("·", "|").replace("…", "...")
+        cv2.putText(canvas, ascii_text, origin, cv2.FONT_HERSHEY_SIMPLEX, size / 32.0, HALO_COLOR, thickness + 3, cv2.LINE_AA)
+        cv2.putText(canvas, ascii_text, origin, cv2.FONT_HERSHEY_SIMPLEX, size / 32.0, color, thickness, cv2.LINE_AA)
         return
     image = Image.fromarray(cv2.cvtColor(canvas, cv2.COLOR_BGR2RGB))
     draw = ImageDraw.Draw(image)
     x, y = origin
-    draw.text((x, y), text, font=font, fill=(color[2], color[1], color[0]), stroke_width=max(1, thickness - 1), stroke_fill=(0, 0, 0))
+    draw.text((x, y), text, font=font, fill=_bgr_to_rgb(color), stroke_width=max(1, thickness - 1), stroke_fill=_bgr_to_rgb(HALO_COLOR))
     canvas[:] = cv2.cvtColor(np.asarray(image), cv2.COLOR_RGB2BGR)
 
 
@@ -1176,35 +1574,773 @@ def _wrap_text(text: str, font: int, scale: float, thickness: int, max_width: in
     return lines
 
 
-def _draw_subtitle(canvas: np.ndarray, structured: str, narrative: str, frame_index: int, frame_count: int,
-                   band_height: int, label_lines: list[str] | None = None, label_notice: str | None = None) -> None:
-    """Draw the AR label block and the natural-language description in the bottom strip.
+def _parse_lr_line(line: str) -> tuple[str | None, str | None]:
+    """Parse ``L: ..., R: ...`` style AR atomic labels into (left_text, right_text)."""
+    text = line.strip()
+    match = _LR_PATTERN.match(text)
+    if match:
+        return match.group(1).strip(), match.group(2).strip()
+    match = _L_ONLY_PATTERN.match(text)
+    if match:
+        return match.group(1).strip(), None
+    match = _R_ONLY_PATTERN.match(text)
+    if match:
+        return None, match.group(1).strip()
+    return None, None
 
-    Labels live only in this band; the pose/video panes are never covered.
-    ``label_notice`` is the explicit marker for absent/unlabeled input — the
-    renderer never invents label text from other fields.
+
+def _ascii_safe(text: str) -> str:
+    """Replace common typography symbols with ASCII equivalents for cv2.putText."""
+    return (
+        str(text or "")
+        .replace("\u00b7", "|")
+        .replace("\u2026", "...")
+        .replace("\u2014", "-")
+        .replace("\u2013", "-")
+        .replace("\u2022", "*")
+    )
+
+
+def _truncate_pil(text: str, font, max_width: int) -> str:
+    """Truncate ``text`` with an ellipsis so its rendered PIL width fits ``max_width``."""
+    raw = str(text or "")
+    if not raw or max_width <= 0:
+        return ""
+    bb = font.getbbox(raw)
+    if int(bb[2] - bb[0]) <= max_width:
+        return raw
+    ellipsis = "\u2026"
+    eb = font.getbbox(ellipsis)
+    if int(eb[2] - eb[0]) > max_width:
+        return ""
+    lo, hi = 0, len(raw)
+    while lo < hi:
+        mid = (lo + hi + 1) // 2
+        candidate = raw[:mid].rstrip() + ellipsis
+        cb = font.getbbox(candidate)
+        if int(cb[2] - cb[0]) <= max_width:
+            lo = mid
+        else:
+            hi = mid - 1
+    if lo == 0:
+        return ""
+    return raw[:lo].rstrip() + ellipsis
+
+
+def _truncate_cv(text: str, scale: float, thickness: int, max_width: int) -> str:
+    """Truncate ASCII-sanitized ``text`` with ``...`` so OpenCV text fits ``max_width``."""
+    raw = _ascii_safe(text)
+    if not raw or max_width <= 0:
+        return ""
+    if cv2.getTextSize(raw, cv2.FONT_HERSHEY_SIMPLEX, scale, thickness)[0][0] <= max_width:
+        return raw
+    ellipsis = "..."
+    if cv2.getTextSize(ellipsis, cv2.FONT_HERSHEY_SIMPLEX, scale, thickness)[0][0] > max_width:
+        return ""
+    lo, hi = 0, len(raw)
+    while lo < hi:
+        mid = (lo + hi + 1) // 2
+        candidate = raw[:mid].rstrip() + ellipsis
+        if cv2.getTextSize(candidate, cv2.FONT_HERSHEY_SIMPLEX, scale, thickness)[0][0] <= max_width:
+            lo = mid
+        else:
+            hi = mid - 1
+    if lo == 0:
+        return ""
+    return raw[:lo].rstrip() + ellipsis
+
+
+def _build_timeline_tracks(
+    label_segments: list | None,
+    activities_items: list | None,
+) -> tuple[list[dict[str, object]], list | None]:
+    """Build Gallery 3-track timeline specs and carry-over-resolved label segments."""
+    labels_mod = _labels_module()
+    parsed = labels_mod.parse_bilateral_tracks(label_segments) if label_segments else None
+    resolved_segments = parsed["resolved"] if parsed is not None else label_segments
+    tracks: list[dict[str, object]] = []
+    if activities_items:
+        tracks.append({
+            "id": "activity",
+            "label": "Activity",
+            "tone": "subtask",
+            "dot": None,
+            "segments": [(float(s), float(e), str(lbl)) for s, e, lbl, _, _ in activities_items],
+        })
+    if parsed is not None:
+        if parsed["is_bilateral"]:
+            if parsed["left"]:
+                tracks.append({
+                    "id": "left",
+                    "label": "Left",
+                    "tone": "left",
+                    "dot": "left",
+                    "segments": list(parsed["left"]),
+                })
+            if parsed["right"]:
+                tracks.append({
+                    "id": "right",
+                    "label": "Right",
+                    "tone": "right",
+                    "dot": "right",
+                    "segments": list(parsed["right"]),
+                })
+            if parsed["subtask"] and not activities_items:
+                tracks.insert(0, {
+                    "id": "subtask",
+                    "label": "Subtask",
+                    "tone": "subtask",
+                    "dot": None,
+                    "segments": list(parsed["subtask"]),
+                })
+        elif parsed["subtask"]:
+            tracks.append({
+                "id": "subtask",
+                "label": "Subtask",
+                "tone": "subtask",
+                "dot": None,
+                "segments": list(parsed["subtask"]),
+            })
+    return tracks, resolved_segments
+
+
+def _format_ruler_sec(seconds: float) -> str:
+    rounded = round(float(seconds), 1)
+    if abs(rounded - round(rounded)) < 1e-6:
+        return f"{int(round(rounded))}s"
+    return f"{rounded:.1f}s"
+
+
+def _draw_subtitle(canvas: np.ndarray, structured: str, narrative: str, frame_index: int, frame_count: int,
+                   band_height: int, label_lines: list[str] | None = None, label_notice: str | None = None,
+                   activity_lines: list[str] | None = None) -> None:
+    """Draw the Gallery dark slate caption & timeline band at the bottom of the frame.
+
+    Labels live strictly inside this band; the video and 3D panes are never covered.
+    ``label_notice`` marks absent/unlabeled input explicitly without fabricating text.
     """
-    del structured, frame_index, frame_count
+    del structured
     height, width = canvas.shape[:2]
     y0 = height - band_height
-    layer = canvas.copy()
-    cv2.rectangle(layer, (0, y0), (width, height), (0, 0, 0), -1)
-    cv2.addWeighted(layer, 0.72, canvas, 0.28, 0.0, canvas)
-    y = y0 + 42
+    if band_height <= 0 or y0 < 0:
+        return
+
+    # Gallery dark slate surface #0D1421 with 1px #25324A top border.
+    band = canvas[y0:height, 0:width]
+    band[:] = BAND_BG_COLOR
+    band[0:1, :] = DIVIDER_COLOR
+
+    ui_scale = min(1.0, max(0.58, width / 1280.0))
+    pad_x = max(14, int(round(24 * ui_scale)))
+    track_h = max(3, int(round(4 * ui_scale)))
+    track_y1 = band_height - max(10, int(round(12 * ui_scale)))
+    track_y0 = max(4, track_y1 - track_h)
+    caption_bottom = min(track_y0 - max(12, int(round(16 * ui_scale))), 86 if band_height >= 190 else 82)
+    timecode_reserve = int(round(320 * ui_scale)) if width >= 900 else 0
+
+    # Bottom 4px sleek timeline progress bar (#182235 track + #4F8EF7 fill).
+    # Replaced by the 3-track segmented timeline when labels or activities are supplied.
+    track_x0 = pad_x
+    track_x1 = max(track_x0 + 20, width - pad_x)
+    _draw_rounded_rect(band, track_x0, track_y0, track_x1, track_y1, track_h // 2, PROGRESS_TRACK, -1)
+    progress = float(np.clip(frame_index / max(1, frame_count - 1), 0.0, 1.0)) if frame_count > 1 else 1.0
+    fill_w = int(round((track_x1 - track_x0) * progress))
+    if fill_w >= 2:
+        _draw_rounded_rect(band, track_x0, track_y0, track_x0 + fill_w, track_y1, track_h // 2, PROGRESS_FILL, -1)
+
+    has_any_text = bool(activity_lines or label_notice is not None or label_lines or (narrative and narrative.strip()))
+    if not has_any_text:
+        return
+
+    act_font_sz = max(13, int(round(19 * ui_scale)))
+    pill_font_sz = max(10, int(round(12 * ui_scale)))
+    body_font_sz = max(12, int(round(17 * ui_scale)))
+    pil_act = _text_font(act_font_sz, bold=True)
+    pil_pill = _text_font(pill_font_sz, bold=True)
+    pil_body = _text_font(body_font_sz, bold=False)
+    pil_body_bold = _text_font(body_font_sz, bold=True)
+    use_pil = Image is not None and ImageDraw is not None and pil_act is not None and pil_body is not None and pil_pill is not None
+
+    if use_pil:
+        pil_img = Image.fromarray(cv2.cvtColor(band, cv2.COLOR_BGR2RGB))
+        draw = ImageDraw.Draw(pil_img)
+        aa_dots: list[tuple[int, int, int, tuple[int, int, int]]] = []
+        cur_y = max(10, int(round((14 if activity_lines else 18) * ui_scale)))
+
+        if activity_lines:
+            # Row 1: sleek #1E5FC2 rounded pill "ACTIVITY" + crisp bold #EDF2FA text.
+            raw_act = " ".join(line.strip() for line in activity_lines if line.strip())
+            if raw_act.lower().startswith("activity:"):
+                raw_act = raw_act[9:].strip()
+            pill_label = "ACTIVITY"
+            pb = pil_pill.getbbox(pill_label)
+            pw = int(pb[2] - pb[0])
+            ph = int(pb[3] - pb[1])
+            pill_pad_x = max(7, int(round(10 * ui_scale)))
+            pill_pad_y = max(4, int(round(5 * ui_scale)))
+            pill_h = ph + 2 * pill_pad_y
+            pill_w = pw + 2 * pill_pad_x
+            if cur_y + pill_h <= caption_bottom:
+                draw.rounded_rectangle(
+                    (pad_x, cur_y, pad_x + pill_w, cur_y + pill_h),
+                    radius=max(4, int(round(6 * ui_scale))),
+                    fill=_bgr_to_rgb(ACTIVITY_PILL_BG),
+                )
+                draw.text(
+                    (pad_x + pill_pad_x - pb[0], cur_y + pill_pad_y - pb[1]),
+                    pill_label,
+                    font=pil_pill,
+                    fill=(255, 255, 255),
+                )
+                act_font = _text_font(act_font_sz, bold=True, cjk=_needs_cjk(raw_act)) or pil_act
+                tx = pad_x + pill_w + max(10, int(round(12 * ui_scale)))
+                max_act_w = max(40, width - pad_x - timecode_reserve - tx)
+                act_draw = _truncate_pil(raw_act, act_font, max_act_w)
+                ab = act_font.getbbox(act_draw or "A")
+                ah = int(ab[3] - ab[1])
+                ty = cur_y + (pill_h - ah) // 2 - ab[1]
+                draw.text((tx, ty), act_draw, font=act_font, fill=_bgr_to_rgb(TEXT_PRIMARY))
+                cur_y += max(pill_h, ah) + max(9, int(round(11 * ui_scale)))
+
+        if label_notice is not None:
+            if cur_y + body_font_sz <= caption_bottom:
+                nb = pil_body.getbbox(label_notice)
+                draw.text((pad_x, cur_y - nb[1]), label_notice, font=pil_body, fill=_bgr_to_rgb(HAND_COLORS[1]))
+                cur_y += max(body_font_sz, int(nb[3] - nb[1])) + max(6, int(round(8 * ui_scale)))
+        elif label_lines:
+            line_gap = max(6, int(round(8 * ui_scale)))
+            dot_r = max(4, int(round(4.5 * ui_scale)))
+            for line in label_lines:
+                if cur_y + body_font_sz > caption_bottom:
+                    break
+                left_txt, right_txt = _parse_lr_line(line)
+                if left_txt is not None or right_txt is not None:
+                    x_pos = pad_x
+                    parts: list[tuple[str, str, tuple[int, int, int]]] = []
+                    if left_txt is not None:
+                        parts.append(("L", left_txt, HAND_COLORS[0]))
+                    if right_txt is not None:
+                        parts.append(("R", right_txt, HAND_COLORS[1]))
+                    row_h = body_font_sz + 6
+                    item_gap = max(22, int(round(32 * ui_scale)))
+                    row_avail_w = max(80, width - 2 * pad_x - (timecode_reserve if not activity_lines else 0))
+                    per_slot_max = (row_avail_w - item_gap) // 2 if len(parts) == 2 else row_avail_w
+                    for idx_p, (tag, txt, hand_bgr) in enumerate(parts):
+                        tb = pil_body_bold.getbbox(tag)
+                        tw_tag = int(tb[2] - tb[0])
+                        th_tag = int(tb[3] - tb[1])
+                        tag_pill_h = max(th_tag + 8, dot_r * 2 + 8)
+                        tag_pill_w = dot_r * 2 + tw_tag + 18
+                        tint = (
+                            int(BAND_BG_COLOR[2] * 0.80 + hand_bgr[2] * 0.20),
+                            int(BAND_BG_COLOR[1] * 0.80 + hand_bgr[1] * 0.20),
+                            int(BAND_BG_COLOR[0] * 0.80 + hand_bgr[0] * 0.20),
+                        )
+                        draw.rounded_rectangle(
+                            (x_pos, cur_y, x_pos + tag_pill_w, cur_y + tag_pill_h),
+                            radius=max(4, int(round(5 * ui_scale))),
+                            fill=tint,
+                        )
+                        cy_dot = cur_y + tag_pill_h // 2
+                        cx_dot = x_pos + 7 + dot_r
+                        aa_dots.append((cx_dot, cy_dot, dot_r, hand_bgr))
+                        draw.text(
+                            (cx_dot + dot_r + 5 - tb[0], cur_y + (tag_pill_h - th_tag) // 2 - tb[1]),
+                            tag,
+                            font=pil_body_bold,
+                            fill=_bgr_to_rgb(hand_bgr),
+                        )
+                        x_pos += tag_pill_w + max(8, int(round(10 * ui_scale)))
+                        val_font = _text_font(body_font_sz, bold=False, cjk=_needs_cjk(txt)) or pil_body
+                        max_val_w = max(40, width - pad_x - x_pos)
+                        if len(parts) == 2 and idx_p == 0:
+                            max_val_w = min(max_val_w, max(60, per_slot_max - tag_pill_w - 10))
+                        val_draw = _truncate_pil(txt, val_font, max_val_w)
+                        vb = val_font.getbbox(val_draw or "A")
+                        vh = int(vb[3] - vb[1])
+                        vw = int(vb[2] - vb[0])
+                        val_color = TEXT_MUTED if txt.strip() in ("=", "no visible action") else TEXT_BODY
+                        draw.text(
+                            (x_pos - vb[0], cur_y + (tag_pill_h - vh) // 2 - vb[1]),
+                            val_draw,
+                            font=val_font,
+                            fill=_bgr_to_rgb(val_color),
+                        )
+                        x_pos += vw + item_gap
+                        row_h = max(row_h, tag_pill_h)
+                    cur_y += row_h + line_gap
+                else:
+                    l_font = _text_font(body_font_sz, bold=False, cjk=_needs_cjk(line)) or pil_body
+                    max_line_w = max(60, width - 2 * pad_x - (timecode_reserve if not activity_lines and cur_y < 40 else 0))
+                    line_draw = _truncate_pil(line, l_font, max_line_w)
+                    lb = l_font.getbbox(line_draw or "A")
+                    lh = int(lb[3] - lb[1])
+                    draw.text((pad_x - lb[0], cur_y - lb[1]), line_draw, font=l_font, fill=_bgr_to_rgb(TEXT_BODY))
+                    cur_y += max(body_font_sz, lh) + line_gap
+
+        if narrative and narrative.strip():
+            nar_lines = _wrap_text(narrative, cv2.FONT_HERSHEY_SIMPLEX, 0.56 * ui_scale, 1, width - 2 * pad_x)
+            for line in nar_lines[:2]:
+                if cur_y + body_font_sz > caption_bottom:
+                    break
+                nf = _text_font(body_font_sz, bold=False, cjk=_needs_cjk(line)) or pil_body
+                nb = nf.getbbox(line)
+                draw.text((pad_x - nb[0], cur_y - nb[1]), line, font=nf, fill=_bgr_to_rgb(TEXT_BODY))
+                cur_y += max(body_font_sz, int(nb[3] - nb[1])) + max(5, int(round(7 * ui_scale)))
+
+        band[:] = cv2.cvtColor(np.asarray(pil_img), cv2.COLOR_RGB2BGR)
+        for cx_d, cy_d, rad_d, col_d in aa_dots:
+            cv2.circle(band, (cx_d, cy_d), rad_d, col_d, -1, cv2.LINE_AA)
+        return
+
+    # OpenCV fallback when Pillow is not installed (strictly ASCII-safe).
+    cur_y = max(12, int(round((16 if activity_lines else 20) * ui_scale)))
+    if activity_lines:
+        raw_act = " ".join(line.strip() for line in activity_lines if line.strip())
+        if raw_act.lower().startswith("activity:"):
+            raw_act = raw_act[9:].strip()
+        pill_label = "ACTIVITY"
+        p_scale = 0.42 * ui_scale
+        (pw, ph), _ = cv2.getTextSize(pill_label, cv2.FONT_HERSHEY_SIMPLEX, p_scale, 1)
+        pill_w = pw + 16
+        pill_h = ph + 10
+        if cur_y + pill_h <= caption_bottom:
+            _draw_rounded_rect(band, pad_x, cur_y, pad_x + pill_w, cur_y + pill_h, 5, ACTIVITY_PILL_BG, -1)
+            cv2.putText(band, pill_label, (pad_x + 8, cur_y + ph + 5), cv2.FONT_HERSHEY_SIMPLEX,
+                        p_scale, (255, 255, 255), 1, cv2.LINE_AA)
+            act_scale = 0.60 * ui_scale
+            act_thick = max(1, int(round(1.8 * ui_scale)))
+            tx = pad_x + pill_w + 12
+            act_draw = _truncate_cv(raw_act, act_scale, act_thick, max(40, width - pad_x - timecode_reserve - tx))
+            cv2.putText(band, act_draw, (tx, cur_y + ph + 6), cv2.FONT_HERSHEY_SIMPLEX,
+                        act_scale, TEXT_PRIMARY, act_thick, cv2.LINE_AA)
+            cur_y += pill_h + max(10, int(round(12 * ui_scale)))
     if label_notice is not None:
-        cv2.putText(canvas, label_notice, (18, y), cv2.FONT_HERSHEY_SIMPLEX, 0.58,
-                    (80, 200, 255), 1, cv2.LINE_AA)
-        y += 27
+        if cur_y + 18 <= caption_bottom:
+            cv2.putText(band, _ascii_safe(label_notice), (pad_x, cur_y + 15), cv2.FONT_HERSHEY_SIMPLEX,
+                        0.54 * ui_scale, HAND_COLORS[1], 1, cv2.LINE_AA)
+            cur_y += 24
     elif label_lines:
+        dot_r = max(4, int(round(4.5 * ui_scale)))
+        body_scale = 0.54 * ui_scale
+        tag_thick = max(1, int(round(1.5 * ui_scale)))
         for line in label_lines:
-            cv2.putText(canvas, line, (18, y), cv2.FONT_HERSHEY_SIMPLEX, 0.58,
-                        (120, 240, 160), 1, cv2.LINE_AA)
-            y += 27
-    lines = _wrap_text(narrative, cv2.FONT_HERSHEY_SIMPLEX, 0.58, 1, width - 36)
-    remaining = max(0, (height - 6 - y)) // 27
-    for line in lines[:min(3, remaining)]:
-        cv2.putText(canvas, line, (18, y), cv2.FONT_HERSHEY_SIMPLEX, 0.58, (248, 248, 248), 1, cv2.LINE_AA)
-        y += 27
+            if cur_y + 18 > caption_bottom:
+                break
+            left_txt, right_txt = _parse_lr_line(line)
+            if left_txt is not None or right_txt is not None:
+                x_pos = pad_x
+                parts = []
+                if left_txt is not None:
+                    parts.append(("L", left_txt, HAND_COLORS[0]))
+                if right_txt is not None:
+                    parts.append(("R", right_txt, HAND_COLORS[1]))
+                row_avail = max(80, width - 2 * pad_x - (timecode_reserve if not activity_lines else 0))
+                per_slot = (row_avail - 28) // 2 if len(parts) == 2 else row_avail
+                for idx_p, (tag, txt, col) in enumerate(parts):
+                    cv2.circle(band, (x_pos + dot_r, cur_y + 10), dot_r, col, -1, cv2.LINE_AA)
+                    x_pos += dot_r * 2 + 6
+                    cv2.putText(band, tag, (x_pos, cur_y + 15), cv2.FONT_HERSHEY_SIMPLEX,
+                                body_scale, col, tag_thick, cv2.LINE_AA)
+                    (tw_t, _), _ = cv2.getTextSize(tag, cv2.FONT_HERSHEY_SIMPLEX, body_scale, tag_thick)
+                    x_pos += tw_t + 8
+                    max_v = max(40, width - pad_x - x_pos)
+                    if len(parts) == 2 and idx_p == 0:
+                        max_v = min(max_v, max(60, per_slot - 40))
+                    val_draw = _truncate_cv(txt, body_scale, 1, max_v)
+                    val_col = TEXT_MUTED if txt.strip() in ("=", "no visible action") else TEXT_BODY
+                    cv2.putText(band, val_draw, (x_pos, cur_y + 15), cv2.FONT_HERSHEY_SIMPLEX,
+                                body_scale, val_col, 1, cv2.LINE_AA)
+                    (tw_v, _), _ = cv2.getTextSize(val_draw, cv2.FONT_HERSHEY_SIMPLEX, body_scale, 1)
+                    x_pos += tw_v + 26
+                cur_y += 24
+            else:
+                max_l = max(60, width - 2 * pad_x - (timecode_reserve if not activity_lines and cur_y < 40 else 0))
+                line_draw = _truncate_cv(line, body_scale, 1, max_l)
+                cv2.putText(band, line_draw, (pad_x, cur_y + 15), cv2.FONT_HERSHEY_SIMPLEX,
+                            body_scale, TEXT_BODY, 1, cv2.LINE_AA)
+                cur_y += 24
+    if narrative and narrative.strip():
+        lines = _wrap_text(_ascii_safe(narrative), cv2.FONT_HERSHEY_SIMPLEX, 0.54 * ui_scale, 1, width - 2 * pad_x)
+        for line in lines[:2]:
+            if cur_y + 18 > caption_bottom:
+                break
+            cv2.putText(band, line, (pad_x, cur_y + 15), cv2.FONT_HERSHEY_SIMPLEX,
+                        0.54 * ui_scale, TEXT_BODY, 1, cv2.LINE_AA)
+            cur_y += 22
+
+
+def _segment_palette(tone: str, active: bool) -> tuple[tuple[int, int, int], tuple[int, int, int] | None, tuple[int, int, int]]:
+    """Return ``(fill_bgr, border_bgr, text_bgr)`` matching Gallery dark-theme timeline tokens."""
+    if tone == "left":
+        return (
+            (SEG_LEFT_ACTIVE_BG, SEG_LEFT_ACTIVE_BORDER, SEG_ACTIVE_FG)
+            if active
+            else (SEG_LEFT_BG, None, SEG_LEFT_FG)
+        )
+    if tone == "right":
+        return (
+            (SEG_RIGHT_ACTIVE_BG, SEG_RIGHT_ACTIVE_BORDER, SEG_ACTIVE_FG)
+            if active
+            else (SEG_RIGHT_BG, None, SEG_RIGHT_FG)
+        )
+    return (
+        (SEG_SUBTASK_ACTIVE_BG, SEG_SUBTASK_ACTIVE_BORDER, SEG_ACTIVE_FG)
+        if active
+        else (SEG_SUBTASK_BG, None, SEG_SUBTASK_FG)
+    )
+
+
+def _draw_band_timeline(
+    canvas: np.ndarray,
+    band_height: int,
+    tracks: list[dict[str, object]],
+    time_sec: float,
+    timeline_duration: float,
+    frame_index: int,
+    frame_count: int,
+    total_sec: float,
+    *,
+    active_activity_label: str | None = None,
+) -> None:
+    """Draw Gallery's 3-track segmented timeline with playhead, ruler, and timecode in the bottom band."""
+    height, width = canvas.shape[:2]
+    y0 = height - band_height
+    if not tracks or band_height < 130 or width < 260 or y0 < 0:
+        return
+
+    band = canvas[y0:height, 0:width]
+    ui_scale = min(1.0, max(0.58, width / 1280.0))
+    pad_x = max(14, int(round(24 * ui_scale)))
+    tl_y0 = 90 if band_height >= 190 else 86
+    if tl_y0 >= band_height - 24:
+        return
+
+    # Clear the bottom half of the band (replacing the single 4px progress bar) and draw inner hairline.
+    band[tl_y0:band_height, :] = BAND_BG_COLOR
+    band[tl_y0:tl_y0 + 1, pad_x:max(pad_x + 1, width - pad_x)] = TIMELINE_DIVIDER_COLOR
+
+    # Compute vertical layout for 1..3 slim rounded track rails + ruler row below.
+    n_tracks = len(tracks)
+    ruler_h = max(14, int(round(17 * ui_scale)))
+    bot_margin = max(6, int(round(8 * ui_scale)))
+    top_pad = max(5, int(round(6 * ui_scale)))
+    avail_h = max(18, band_height - (tl_y0 + top_pad) - ruler_h - bot_margin)
+    if n_tracks >= 3:
+        track_gap = 5 if band_height >= 190 else 3
+        track_h = max(12, min(22, (avail_h - track_gap * (n_tracks - 1)) // n_tracks))
+    elif n_tracks == 2:
+        track_gap = 6 if band_height >= 190 else 4
+        track_h = max(14, min(24, (avail_h - track_gap) // 2))
+    else:
+        track_gap = 0
+        track_h = max(16, min(26, avail_h))
+    stack_h = n_tracks * track_h + max(0, n_tracks - 1) * track_gap
+    tracks_top = tl_y0 + top_pad + max(0, (avail_h - stack_h) // 2)
+    tracks_bot = tracks_top + stack_h
+
+    # Horizontal geometry: left label column (~82px at 1080p) + full-width segmented rail.
+    label_col_w = max(64, int(round(82 * ui_scale)))
+    label_gap = max(8, int(round(12 * ui_scale)))
+    rail_x0 = pad_x + label_col_w + label_gap
+    rail_x1 = max(rail_x0 + 40, width - pad_x)
+    rail_w = rail_x1 - rail_x0
+    dur = max(float(timeline_duration), 1e-3)
+    t_clamped = max(0.0, min(float(time_sec), dur))
+    meta_text = f"{_format_clock(time_sec)} / {_format_clock(total_sec)}  ·  frame {frame_index + 1} / {frame_count}"
+    place_timecode_top = width >= 900
+
+    # Time ticks matching Gallery AnnotationViewer.
+    if dur <= 4.0:
+        tick_step = 1.0
+    elif dur <= 20.0:
+        tick_step = 2.0
+    elif dur <= 60.0:
+        tick_step = 5.0
+    elif dur <= 120.0:
+        tick_step = 10.0
+    else:
+        tick_step = 30.0
+    ticks: list[float] = [0.0]
+    t_cursor = tick_step
+    while t_cursor < dur - 0.45 * tick_step:
+        ticks.append(t_cursor)
+        t_cursor += tick_step
+    if dur > 0.25:
+        ticks.append(dur)
+
+    dot_r = max(3, int(round(3.5 * ui_scale)))
+    seg_pad = max(4, int(round(7 * ui_scale)))
+    lbl_font_sz = max(10, int(round(12 * ui_scale)))
+    seg_font_sz = max(10, int(round(12 * ui_scale)))
+    ruler_font_sz = max(9, int(round(11 * ui_scale)))
+    meta_font_sz = max(11, int(round(13 * ui_scale)))
+
+    pil_lbl = _text_font(lbl_font_sz, bold=True)
+    pil_seg = _text_font(seg_font_sz, bold=False)
+    pil_seg_bold = _text_font(seg_font_sz, bold=True)
+    pil_ruler = _text_font(ruler_font_sz, bold=False)
+    pil_meta = _text_font(meta_font_sz, bold=False)
+    use_pil = (
+        Image is not None
+        and ImageDraw is not None
+        and pil_lbl is not None
+        and pil_seg is not None
+        and pil_ruler is not None
+        and pil_meta is not None
+    )
+
+    aa_dots: list[tuple[int, int, int, tuple[int, int, int]]] = []
+    if use_pil:
+        pil_img = Image.fromarray(cv2.cvtColor(band, cv2.COLOR_BGR2RGB))
+        draw = ImageDraw.Draw(pil_img)
+
+        # Right-aligned timecode: top-right on Row 1 when wide (>=900px), else bottom-right on ruler.
+        meta_bb = pil_meta.getbbox(meta_text)
+        meta_tw = int(meta_bb[2] - meta_bb[0])
+        meta_th = int(meta_bb[3] - meta_bb[1])
+        ruler_right_limit = rail_x1
+        if place_timecode_top:
+            mx = max(pad_x, width - pad_x - meta_tw)
+            my = max(10, int(round(14 * ui_scale))) + max(0, (24 - meta_th) // 2)
+            draw.text((mx - meta_bb[0], my - meta_bb[1]), meta_text, font=pil_meta, fill=_bgr_to_rgb(TEXT_MUTED))
+        else:
+            mx = max(pad_x, width - pad_x - meta_tw)
+            my = min(band_height - meta_th - 3, tracks_bot + 3)
+            draw.text((mx - meta_bb[0], my - meta_bb[1]), meta_text, font=pil_meta, fill=_bgr_to_rgb(TEXT_MUTED))
+            ruler_right_limit = mx - 12
+
+        for idx, track in enumerate(tracks):
+            ty0 = tracks_top + idx * (track_h + track_gap)
+            ty1 = ty0 + track_h
+            tone = str(track["tone"])
+            dot_bgr = HAND_COLORS[0] if tone == "left" else (HAND_COLORS[1] if tone == "right" else PROGRESS_FILL)
+            cy_mid = (ty0 + ty1) // 2
+            aa_dots.append((pad_x + dot_r, cy_mid, dot_r, dot_bgr))
+
+            lbl_text = str(track["label"])
+            lb = pil_lbl.getbbox(lbl_text)
+            lh = int(lb[3] - lb[1])
+            draw.text(
+                (pad_x + dot_r * 2 + 7 - lb[0], ty0 + (track_h - lh) // 2 - lb[1]),
+                lbl_text,
+                font=pil_lbl,
+                fill=_bgr_to_rgb(TEXT_MUTED),
+            )
+
+            # Full-width #182235 track rail.
+            draw.rounded_rectangle(
+                (rail_x0, ty0, rail_x1, ty1),
+                radius=max(3, min(5, track_h // 4)),
+                fill=_bgr_to_rgb(PROGRESS_TRACK),
+            )
+
+            track_id = str(track["id"])
+            for seg_start, seg_end, seg_text in track["segments"]:
+                s_clamp = max(0.0, min(float(seg_start), dur))
+                e_clamp = max(s_clamp, min(float(seg_end), dur))
+                if e_clamp <= s_clamp:
+                    continue
+                sx0 = rail_x0 + int(round(rail_w * (s_clamp / dur)))
+                sx1 = rail_x0 + int(round(rail_w * (e_clamp / dur)))
+                if sx1 < rail_x1 and (sx1 - sx0) >= 6:
+                    draw_x1 = sx1 - 2
+                else:
+                    draw_x1 = min(rail_x1, max(sx0 + 2, sx1))
+                in_interval = float(seg_start) <= time_sec < float(seg_end)
+                if track_id == "activity" and active_activity_label is not None and in_interval:
+                    is_active = (str(seg_text) == active_activity_label)
+                else:
+                    is_active = in_interval
+                fill_bgr, border_bgr, fg_bgr = _segment_palette(tone, is_active)
+                seg_rad = max(2, min(4, track_h // 5))
+                draw.rounded_rectangle(
+                    (sx0, ty0, draw_x1, ty1),
+                    radius=seg_rad,
+                    fill=_bgr_to_rgb(fill_bgr),
+                    outline=_bgr_to_rgb(border_bgr) if border_bgr is not None else None,
+                    width=1 if border_bgr is not None else 0,
+                )
+                seg_w = draw_x1 - sx0
+                if seg_w >= 26 and track_h >= 13:
+                    sf_base = (pil_seg_bold if (is_active and pil_seg_bold is not None) else pil_seg)
+                    sf = _text_font(seg_font_sz, bold=is_active, cjk=_needs_cjk(str(seg_text))) or sf_base
+                    shown = _truncate_pil(str(seg_text), sf, seg_w - 2 * seg_pad)
+                    if shown:
+                        sb = sf.getbbox(shown)
+                        sh = int(sb[3] - sb[1])
+                        draw.text(
+                            (sx0 + seg_pad - sb[0], ty0 + (track_h - sh) // 2 - sb[1]),
+                            shown,
+                            font=sf,
+                            fill=_bgr_to_rgb(fg_bgr),
+                        )
+
+        # Subtle ruler ticks below the bottom track.
+        ruler_y = tracks_bot + max(3, int(round(4 * ui_scale)))
+        last_tick_right = -1000
+        for t_idx, tick in enumerate(ticks):
+            t_label = _format_ruler_sec(tick)
+            tb = pil_ruler.getbbox(t_label)
+            tw = int(tb[2] - tb[0])
+            th = int(tb[3] - tb[1])
+            if ruler_y + th > band_height - 1:
+                break
+            tx_center = rail_x0 + int(round(rail_w * (tick / dur)))
+            if t_idx == 0:
+                tx = rail_x0
+            elif t_idx == len(ticks) - 1:
+                tx = rail_x1 - tw
+            else:
+                tx = tx_center - tw // 2
+            if tx < last_tick_right + 10 or tx + tw > ruler_right_limit:
+                continue
+            draw.text((tx - tb[0], ruler_y - tb[1]), t_label, font=pil_ruler, fill=_bgr_to_rgb(TEXT_MUTED))
+            last_tick_right = tx + tw
+
+        band[:] = cv2.cvtColor(np.asarray(pil_img), cv2.COLOR_RGB2BGR)
+    else:
+        # OpenCV-only fallback (strictly ASCII-safe).
+        ascii_meta = _ascii_safe(meta_text)
+        meta_scale = 0.42 * ui_scale
+        (meta_tw, meta_th), _ = cv2.getTextSize(ascii_meta, cv2.FONT_HERSHEY_SIMPLEX, meta_scale, 1)
+        ruler_right_limit = rail_x1
+        if place_timecode_top:
+            mx = max(pad_x, width - pad_x - meta_tw)
+            my = max(14, int(round(20 * ui_scale))) + meta_th // 2
+            cv2.putText(band, ascii_meta, (mx, my), cv2.FONT_HERSHEY_SIMPLEX, meta_scale, TEXT_MUTED, 1, cv2.LINE_AA)
+        else:
+            mx = max(pad_x, width - pad_x - meta_tw)
+            my = min(band_height - 4, tracks_bot + meta_th + 4)
+            cv2.putText(band, ascii_meta, (mx, my), cv2.FONT_HERSHEY_SIMPLEX, meta_scale, TEXT_MUTED, 1, cv2.LINE_AA)
+            ruler_right_limit = mx - 12
+
+        lbl_scale = 0.39 * ui_scale
+        seg_scale = 0.38 * ui_scale
+        ruler_scale = 0.34 * ui_scale
+        for idx, track in enumerate(tracks):
+            ty0 = tracks_top + idx * (track_h + track_gap)
+            ty1 = ty0 + track_h
+            tone = str(track["tone"])
+            dot_bgr = HAND_COLORS[0] if tone == "left" else (HAND_COLORS[1] if tone == "right" else PROGRESS_FILL)
+            cy_mid = (ty0 + ty1) // 2
+            aa_dots.append((pad_x + dot_r, cy_mid, dot_r, dot_bgr))
+
+            lbl_text = _ascii_safe(str(track["label"]))
+            (_, lh), _ = cv2.getTextSize(lbl_text, cv2.FONT_HERSHEY_SIMPLEX, lbl_scale, 1)
+            cv2.putText(
+                band, lbl_text, (pad_x + dot_r * 2 + 7, ty0 + (track_h + lh) // 2),
+                cv2.FONT_HERSHEY_SIMPLEX, lbl_scale, TEXT_MUTED, 1, cv2.LINE_AA,
+            )
+
+            _draw_rounded_rect(band, rail_x0, ty0, rail_x1, ty1, max(2, min(4, track_h // 4)), PROGRESS_TRACK, -1)
+
+            track_id = str(track["id"])
+            for seg_start, seg_end, seg_text in track["segments"]:
+                s_clamp = max(0.0, min(float(seg_start), dur))
+                e_clamp = max(s_clamp, min(float(seg_end), dur))
+                if e_clamp <= s_clamp:
+                    continue
+                sx0 = rail_x0 + int(round(rail_w * (s_clamp / dur)))
+                sx1 = rail_x0 + int(round(rail_w * (e_clamp / dur)))
+                draw_x1 = (sx1 - 2) if (sx1 < rail_x1 and (sx1 - sx0) >= 6) else min(rail_x1, max(sx0 + 2, sx1))
+                in_interval = float(seg_start) <= time_sec < float(seg_end)
+                if track_id == "activity" and active_activity_label is not None and in_interval:
+                    is_active = (str(seg_text) == active_activity_label)
+                else:
+                    is_active = in_interval
+                fill_bgr, border_bgr, fg_bgr = _segment_palette(tone, is_active)
+                seg_rad = max(2, min(3, track_h // 5))
+                _draw_rounded_rect(band, sx0, ty0, draw_x1, ty1, seg_rad, fill_bgr, -1)
+                if border_bgr is not None:
+                    _draw_rounded_rect(band, sx0, ty0, draw_x1, ty1, seg_rad, border_bgr, 1)
+                seg_w = draw_x1 - sx0
+                if seg_w >= 26 and track_h >= 13:
+                    shown = _truncate_cv(str(seg_text), seg_scale, 1, seg_w - 2 * seg_pad)
+                    if shown:
+                        (_, sh), _ = cv2.getTextSize(shown, cv2.FONT_HERSHEY_SIMPLEX, seg_scale, 1)
+                        cv2.putText(
+                            band, shown, (sx0 + seg_pad, ty0 + (track_h + sh) // 2),
+                            cv2.FONT_HERSHEY_SIMPLEX, seg_scale, fg_bgr, 1, cv2.LINE_AA,
+                        )
+
+        ruler_y_base = min(band_height - 4, tracks_bot + 13)
+        last_tick_right = -1000
+        for t_idx, tick in enumerate(ticks):
+            t_label = _format_ruler_sec(tick)
+            (tw, _), _ = cv2.getTextSize(t_label, cv2.FONT_HERSHEY_SIMPLEX, ruler_scale, 1)
+            tx_center = rail_x0 + int(round(rail_w * (tick / dur)))
+            tx = rail_x0 if t_idx == 0 else (rail_x1 - tw if t_idx == len(ticks) - 1 else tx_center - tw // 2)
+            if tx < last_tick_right + 10 or tx + tw > ruler_right_limit:
+                continue
+            cv2.putText(band, t_label, (tx, ruler_y_base), cv2.FONT_HERSHEY_SIMPLEX, ruler_scale, TEXT_MUTED, 1, cv2.LINE_AA)
+            last_tick_right = tx + tw
+
+    # Anti-aliased track label dots.
+    for cx_d, cy_d, rad_d, col_d in aa_dots:
+        cv2.circle(band, (cx_d, cy_d), rad_d, col_d, -1, cv2.LINE_AA)
+
+    # Crisp vertical playhead needle spanning all active track rails.
+    px = int(np.clip(rail_x0 + int(round(rail_w * (t_clamped / dur))), rail_x0, rail_x1))
+    py0 = max(tl_y0 + 2, tracks_top - 2)
+    py1 = min(band_height - 2, tracks_bot + 2)
+    # Subtle dark edge contrast for readability over bright active bars.
+    if px - 2 >= rail_x0:
+        cv2.line(band, (px - 2, py0), (px - 2, py1), BAND_BG_COLOR, 1)
+    if px + 2 <= rail_x1:
+        cv2.line(band, (px + 2, py0), (px + 2, py1), BAND_BG_COLOR, 1)
+    cv2.line(band, (px, py0), (px, py1), PLAYHEAD_COLOR, 3)
+    cv2.line(band, (px, py0), (px, py1), PLAYHEAD_CORE, 1)
+    # Small top playhead cap marker (Gallery .playhead > span).
+    cap_y0 = max(tl_y0 + 1, tracks_top - 5)
+    cap_y1 = max(cap_y0 + 2, tracks_top - 1)
+    cv2.rectangle(band, (max(rail_x0, px - 3), cap_y0), (min(rail_x1, px + 3), cap_y1), PLAYHEAD_COLOR, -1)
+
+
+def _draw_band_timecode(canvas: np.ndarray, band_height: int, time_sec: float, total_sec: float,
+                        frame_index: int, frame_count: int) -> None:
+    """Draw right-aligned ``mm:ss.t / mm:ss.t · frame N / M`` strictly above the progress bar."""
+    height, width = canvas.shape[:2]
+    y0 = height - band_height
+    if band_height < 90 or width < 260 or y0 < 0:
+        return
+    ui_scale = min(1.0, max(0.58, width / 1280.0))
+    pad_x = max(14, int(round(24 * ui_scale)))
+    track_h = max(3, int(round(4 * ui_scale)))
+    track_y0 = band_height - max(10, int(round(12 * ui_scale))) - track_h
+    meta_text = f"{_format_clock(time_sec)} / {_format_clock(total_sec)}  ·  frame {frame_index + 1} / {frame_count}"
+    font_sz = max(11, int(round(13 * ui_scale)))
+    font = _text_font(font_sz, bold=False)
+    band = canvas[y0:height, 0:width]
+    if Image is not None and ImageDraw is not None and font is not None:
+        bb = font.getbbox(meta_text)
+        tw = int(bb[2] - bb[0])
+        th = int(bb[3] - bb[1])
+        x = max(pad_x, width - pad_x - tw)
+        y = track_y0 - th - max(6, int(round(8 * ui_scale)))
+        # Keep strictly below top 64px of band so gap-frame top-band checks stay unaffected.
+        if y < 64:
+            return
+        roi_x0 = max(0, x - 4)
+        roi_y0 = max(62, y - 4)
+        roi_x1 = min(width, x + tw + 4)
+        roi_y1 = min(band_height, y + th + 4)
+        roi = band[roi_y0:roi_y1, roi_x0:roi_x1]
+        if roi.size == 0:
+            return
+        pil_img = Image.fromarray(cv2.cvtColor(roi, cv2.COLOR_BGR2RGB))
+        draw = ImageDraw.Draw(pil_img)
+        draw.text((x - roi_x0 - bb[0], y - roi_y0 - bb[1]), meta_text, font=font, fill=_bgr_to_rgb(TEXT_MUTED))
+        roi[:] = cv2.cvtColor(np.asarray(pil_img), cv2.COLOR_RGB2BGR)
+        return
+    ascii_meta = _ascii_safe(meta_text)
+    cv_scale = 0.42 * ui_scale
+    (tw, th), _ = cv2.getTextSize(ascii_meta, cv2.FONT_HERSHEY_SIMPLEX, cv_scale, 1)
+    y = track_y0 - max(6, int(round(8 * ui_scale)))
+    if y - th < 64:
+        return
+    cv2.putText(band, ascii_meta, (max(pad_x, width - pad_x - tw), y),
+                cv2.FONT_HERSHEY_SIMPLEX, cv_scale, TEXT_MUTED, 1, cv2.LINE_AA)
 
 
 def _label_lines_for_frame(segments: list, time_seconds: float, prefix: str, max_width: int) -> list[str]:
@@ -1215,18 +2351,37 @@ def _label_lines_for_frame(segments: list, time_seconds: float, prefix: str, max
             lines.extend(_wrap_text(prefix + text, cv2.FONT_HERSHEY_SIMPLEX, 0.58, 1, max_width))
     if len(lines) > 2:
         lines = lines[:2]
-        lines[-1] = lines[-1].rstrip(" .") + " …"
+        lines[-1] = lines[-1].rstrip(" .") + "..."
     return lines
+
+
+def _active_segment_indices(segments: list, time_seconds: float) -> list[int]:
+    """Return 0-based indices of label segments active at ``time_seconds``."""
+    return [idx for idx, (start, end, _) in enumerate(segments) if start <= time_seconds < end]
+
+
+def _activity_lines_for_frame(
+    activities: list,
+    time_seconds: float,
+    max_width: int,
+    active_segment_indices: list[int] | None = None,
+) -> list[str] | None:
+    """Wrapped Activity header lines active at ``time_seconds``, capped at two."""
+    label = _labels_module().active_activity(
+        activities, time_seconds, active_segment_indices=active_segment_indices
+    )
+    if label is None:
+        return None
+    lines = _wrap_text(f"Activity: {label}", cv2.FONT_HERSHEY_SIMPLEX, 0.60, 2, max_width)
+    if len(lines) > 2:
+        lines = lines[:2]
+        lines[-1] = lines[-1].rstrip(" .") + "..."
+    return lines or None
 
 
 def _subtitle_for_frame(rows: list[dict], frame_index: int, cursor: int, *, cosmos: bool = False) -> tuple[str, str, int]:
     if cosmos:
-        detail = (
-            "I0 has no hand prediction; action row 0 begins at the next video frame."
-            if frame_index == 0 else
-            "Predicted 3D joints; hand visibility and object labels are not provided."
-        )
-        return "", detail, cursor
+        return "", "", cursor
     frame_number = frame_index + 1
     while cursor < len(rows) and frame_number > int(rows[cursor]["起始帧"][1]):
         cursor += 1
@@ -1272,6 +2427,15 @@ def _load_labels(path: Path):
         return labels.validate_sidecar(document)
     except ValueError as exc:
         raise SystemExit(f"labels sidecar is invalid: {exc}") from exc
+
+
+def _load_activities(path: Path):
+    """Load and validate an ``anneal.ar.activities.v1`` file; hard errors on explicit invalid input."""
+    labels = _labels_module()
+    try:
+        return labels.load_activities(path)
+    except (OSError, ValueError) as exc:
+        raise SystemExit(f"activities file is invalid: {exc}") from exc
 
 
 class _LabelClock:
@@ -1415,7 +2579,7 @@ def _output_fps(document: dict, requested: float | None, legacy_fps: float | Non
     return fps
 
 
-_TIMELINE_PROBE_LIMIT = 4 * 1024 * 1024
+_TIMELINE_PROBE_LIMIT = 16 * 1024 * 1024
 _TIMELINE_PROBE_TIMEOUT_SEC = 30.0
 _CFR_GRID_TOL_SEC = 0.002
 _CFR_DELTA_SPREAD_TOL_SEC = 0.002
@@ -1607,7 +2771,7 @@ def _probe_video_timeline(video_path: Path, capture) -> dict[str, object]:
             if scan.isOpened():
                 raw_times: list[float] = []
                 grabbed = 0
-                while grabbed < 20000 and scan.grab():
+                while grabbed < 40000 and scan.grab():
                     grabbed += 1
                     raw_times.append(float(scan.get(cv2.CAP_PROP_POS_MSEC)) / 1000.0)
                 truncated = cv_count > 0 and grabbed < cv_count
@@ -1888,9 +3052,12 @@ def _render_source_hand(source: np.ndarray, side: int, joints_world: np.ndarray,
                 warped_joints = _apply_anchored_affine(projected_joints, projected_joints[0], fit)
                 joint_residual = direct_pixels[MANO16_TO_JSON21] - warped_joints[MANO16_TO_JSON21]
                 mesh_pixels += assets.models[side_name]["weights"] @ joint_residual
-        drawn = _draw_mesh_pixels(source, mesh_pixels, mesh_camera, assets.faces(side_name), HAND_COLORS[side])
+        drawn = _draw_mesh_pixels(
+            source, mesh_pixels, mesh_camera, assets.faces(side_name),
+            HAND_COLORS[side], alpha=0.45, edges=False, y_up=False,
+        )
     skeleton_pixels = _source_skeleton_pixels(joints_world, direct_pixels, pose, intrinsic, pose_valid)
-    _draw_source_skeleton(source, skeleton_pixels, HAND_COLORS[side])
+    _draw_source_skeleton(source, skeleton_pixels, HAND_COLORS[side], draw_palm=(drawn == 0))
     return mesh, drawn
 
 
@@ -1901,60 +3068,73 @@ def _render_world(size: tuple[int, int], pose: np.ndarray, centers: np.ndarray, 
                   view: dict[str, np.ndarray | float] | None = None,
                   floor: dict[str, np.ndarray] | None = None,
                   background: np.ndarray | None = None) -> np.ndarray:
+    del frame_betas, intrinsic, source_size
     width, height = size
     canvas = _spatial_background(width, height) if background is None else background.copy()
-    # Keep the reference cinema-camera proportions, but make the object small
-    # enough to read as a spatial-view anchor rather than a dominant prop.
-    cam_verts, cam_faces = _build_cinema_camera(s=0.085)
-    cam_world = (np.asarray(pose[:3, :3], dtype=np.float64) @ cam_verts.T).T + pose[:3, 3]
+    frustum_hull = _camera_frustum_hull()
     if view is None or floor is None:
         # Single-frame callers (tests, stills) solve the view from this one
         # pose; the render loop passes the clip-wide smoothed track instead.
-        single_view, report = _single_pose_view(pose, frame_joints, cam_verts, width, height)
+        single_view, report = _single_pose_view(pose, frame_joints, frustum_hull, width, height)
         view = single_view if view is None else view
         floor = report["floor"] if floor is None else floor
     _draw_floor_grid(canvas, floor, view)
 
-    skin_color = SKIN_COLOR
+    # Subtle perspective-projected floor drop shadows, tinted rings, and faint plumb lines
+    # ground camera (higher, behind) and hands (lower, forward) unmistakably in 3D.
+    shadow_targets: list[tuple[np.ndarray, float, tuple[int, int, int]]] = [
+        (np.asarray(pose[:3, 3], dtype=np.float64), 0.068, TRAIL_COLOR)
+    ]
+    for side in range(2):
+        joints_world = frame_joints[side]
+        if np.asarray(joints_world).shape == (21, 3) and np.isfinite(joints_world).all():
+            palm_center = np.asarray(joints_world, dtype=np.float64)[list(PALM_RING)].mean(axis=0)
+            shadow_targets.append((palm_center, 0.058, HAND_COLORS[side]))
+    _draw_floor_shadows(canvas, floor, view, shadow_targets)
+
+    # Unified back-to-front Z-depth painter queue across ALL 3D primitives:
+    # trajectory trail, translucent camera frustum faces + subdivided edges,
+    # both hands' shaded MANO triangles, and 21-joint skeletons.
+    queue: list[tuple[float, int, str, tuple]] = []
+
+    trajectory = _trajectory_upto(centers, frame_index)
+    if len(trajectory) >= 2:
+        trail_th = 3 if width >= 500 else 2
+        _draw_view_line(canvas, trajectory, view, TRAIL_COLOR, trail_th, queue=queue, depth_cue=True)
+    _draw_camera_frustum(canvas, pose, view, queue=queue)
+
     for side in range(2):
         joints_world = frame_joints[side]
         if np.asarray(joints_world).shape != (21, 3) or not np.isfinite(joints_world).all():
             continue
         mesh = meshes[side]
-        if mesh is not None:
+        if mesh is not None and assets is not None:
             pixels, _, _, xyz = _project_view(mesh, view, (width, height))
-            _draw_mesh_pixels(canvas, pixels, xyz, assets.faces("left" if side == 0 else "right"), skin_color, alpha=1.0, edges=False)
-        elif frame_betas is None or not _has_beta(frame_betas[side]):
-            _draw_world_skeleton(canvas, joints_world, view, HAND_COLORS[side])
+            _draw_mesh_pixels(
+                canvas, pixels, xyz, assets.faces("left" if side == 0 else "right"),
+                HAND_COLORS[side], alpha=1.0, edges=False, y_up=True, queue=queue,
+            )
+            _draw_world_skeleton(canvas, joints_world, view, HAND_COLORS[side], draw_palm=False, queue=queue)
+        else:
+            _draw_world_skeleton(canvas, joints_world, view, HAND_COLORS[side], draw_palm=True, queue=queue)
 
-    # Painter order matches the spatial view: the camera is the anchor and its
-    # small RGB axis arrows sit on top of the dark body.
-    pixels, _, _, xyz = _project_view(cam_world, view, (width, height))
-    _draw_mesh_pixels(canvas, pixels, xyz, cam_faces, CAMERA_COLOR, alpha=1.0, edges=False)
-    # The trail is drawn AFTER the opaque camera body and before the axis arrows.
-    # Drawing it first buried it completely: the path spans ~0.036 m against a
-    # 0.193 m camera prop, so in these near-static clips it projects entirely
-    # inside the body silhouette (measured: 0 visible trail pixels at every
-    # frame, 130 painted then fully overpainted at the midpoint). In the RRD
-    # reference the blue strip likewise rides over the black body, which is a
-    # painter-order property rather than a scale one -- no geometric
-    # exaggeration is applied here.
-    trajectory = _trajectory_upto(centers, frame_index)
-    if len(trajectory) >= 2:
-        _draw_view_line(canvas, trajectory, view, TRAIL_COLOR, 2)
-    _draw_camera_marker(canvas, pose, view)
+    depth_range = None
+    if queue:
+        zs = [entry[0] for entry in queue]
+        depth_range = (min(zs), max(zs))
+    _flush_scene_queue(canvas, queue, depth_range=depth_range)
     return canvas
 
 
-# Three-pane layout: overlay | follow view | measured camera/hands at 1920 px
-# as 760 / 580 / 580 columns over one full-width caption strip.
+# Three-pane layout: overlay | 3D trajectory | 3D upper body at 1920 px
+# as 760 / 580 / 580 columns over one full-width caption & timeline strip.
 _THREE_PANE_COLUMNS = (760, 580, 580)
-_THREE_PANE_TITLES = ("Hand joints overlay", "Camera and hands: side-rear follow view", "Camera / hands (body unavailable)")
+_THREE_PANE_TITLES = ("Video · Hand Overlay", "3D Trajectory", "3D Upper Body")
 _THREE_PANE_REF = (1920, 914)
 
 
 def _caption_band(output_height: int) -> int:
-    return min(220, max(165, int(round(output_height * 0.145))))
+    return min(230, max(165, int(round(output_height * 0.189))))
 
 
 def _three_pane_layout(width: int, height: int) -> dict[str, object]:
@@ -2013,12 +3193,96 @@ def _overlay_crop(joints_px: list[np.ndarray], source_size: tuple[int, int], pan
     return x, y, crop_w, crop_h
 
 
-def _draw_pane_title(canvas: np.ndarray, x: int, text: str, scale: float) -> None:
-    """Pane title in the SDK title style: white Hershey simplex over a black outline."""
-    thickness = max(1, int(round(2 * scale)))
-    origin = (x + int(round(16 * scale)), int(round(40 * scale)))
-    cv2.putText(canvas, text, origin, cv2.FONT_HERSHEY_SIMPLEX, 0.78 * scale, (0, 0, 0), thickness + 3, cv2.LINE_AA)
-    cv2.putText(canvas, text, origin, cv2.FONT_HERSHEY_SIMPLEX, 0.78 * scale, (255, 255, 255), thickness, cv2.LINE_AA)
+def _draw_pane_title(canvas: np.ndarray, x: int, text: str, scale: float, *, show_hand_legend: bool = False) -> None:
+    """Draw Gallery translucent dark pill header (#0D1421 @ 78%, 1px #25324A border)."""
+    height, width = canvas.shape[:2]
+    s = max(0.45, float(scale))
+    margin_x = max(8, int(round(14 * s)))
+    margin_y = max(8, int(round(14 * s)))
+    pad_x = max(8, int(round(12 * s)))
+    pad_y = max(5, int(round(7 * s)))
+    radius = max(4, int(round(7 * s)))
+    font_size = max(11, int(round(15 * s)))
+    legend_size = max(10, int(round(13 * s)))
+    dot_r = max(3, int(round(4 * s)))
+
+    pil_font = _text_font(font_size, bold=True)
+    pil_legend = _text_font(legend_size, bold=True)
+    if Image is not None and ImageDraw is not None and pil_font is not None and pil_legend is not None:
+        tb = pil_font.getbbox(text)
+        tw = max(1, int(tb[2] - tb[0]))
+        th = max(1, int(tb[3] - tb[1]))
+        legend_extra = 0
+        if show_hand_legend:
+            lb_l = pil_legend.getbbox("L")
+            lb_r = pil_legend.getbbox("R")
+            lw_l = int(lb_l[2] - lb_l[0])
+            lw_r = int(lb_r[2] - lb_r[0])
+            sep_gap = max(8, int(round(12 * s)))
+            item_gap = max(6, int(round(10 * s)))
+            legend_extra = sep_gap + 1 + sep_gap + (dot_r * 2 + 4 + lw_l) + item_gap + (dot_r * 2 + 4 + lw_r)
+        pill_w = tw + legend_extra + 2 * pad_x
+        pill_h = max(th, dot_r * 2 + 2) + 2 * pad_y
+        x0 = max(0, x + margin_x)
+        y0 = max(0, margin_y)
+        x1 = min(width, x0 + pill_w)
+        y1 = min(height, y0 + pill_h)
+        roi = canvas[y0:y1, x0:x1]
+        if roi.size == 0 or roi.shape[1] < 4 or roi.shape[0] < 4:
+            return
+        layer = roi.copy()
+        _draw_rounded_rect(layer, 0, 0, roi.shape[1] - 1, roi.shape[0] - 1, radius, BAND_BG_COLOR, -1)
+        cv2.addWeighted(layer, 0.78, roi, 0.22, 0.0, roi)
+        _draw_rounded_rect(roi, 0, 0, roi.shape[1] - 1, roi.shape[0] - 1, radius, DIVIDER_COLOR, 1)
+        pil_img = Image.fromarray(cv2.cvtColor(roi, cv2.COLOR_BGR2RGB))
+        draw = ImageDraw.Draw(pil_img)
+        ty = (roi.shape[0] - th) // 2 - tb[1]
+        draw.text((pad_x - tb[0], ty), text, font=pil_font, fill=_bgr_to_rgb(TEXT_PRIMARY))
+        legend_dots: list[tuple[int, int, tuple[int, int, int]]] = []
+        if show_hand_legend and roi.shape[1] >= pad_x + tw + legend_extra:
+            cx = pad_x + tw + sep_gap
+            draw.line((cx, pad_y, cx, roi.shape[0] - pad_y), fill=_bgr_to_rgb(DIVIDER_COLOR), width=1)
+            cx += 1 + sep_gap
+            cy_mid = roi.shape[0] // 2
+            for tag, lb, col in (("L", lb_l, HAND_COLORS[0]), ("R", lb_r, HAND_COLORS[1])):
+                legend_dots.append((cx + dot_r, cy_mid, col))
+                cx += dot_r * 2 + 4
+                lh = int(lb[3] - lb[1])
+                draw.text((cx - lb[0], (roi.shape[0] - lh) // 2 - lb[1]), tag, font=pil_legend, fill=_bgr_to_rgb(col))
+                cx += int(lb[2] - lb[0]) + item_gap
+        roi[:] = cv2.cvtColor(np.asarray(pil_img), cv2.COLOR_RGB2BGR)
+        for dx, dy, col in legend_dots:
+            cv2.circle(roi, (dx, dy), dot_r, col, -1, cv2.LINE_AA)
+        return
+
+    # OpenCV fallback when Pillow is unavailable.
+    ascii_text = text.replace("·", "|")
+    cv_scale = max(0.38, 0.50 * s)
+    cv_thick = max(1, int(round(1.3 * s)))
+    (tw, th), _ = cv2.getTextSize(ascii_text, cv2.FONT_HERSHEY_SIMPLEX, cv_scale, cv_thick)
+    legend_extra = max(48, int(round(68 * s))) if show_hand_legend else 0
+    pill_w = tw + legend_extra + 2 * pad_x
+    pill_h = th + 2 * pad_y
+    x0 = max(0, x + margin_x)
+    y0 = max(0, margin_y)
+    x1 = min(width, x0 + pill_w)
+    y1 = min(height, y0 + pill_h)
+    roi = canvas[y0:y1, x0:x1]
+    if roi.size == 0 or roi.shape[1] < 4 or roi.shape[0] < 4:
+        return
+    layer = roi.copy()
+    _draw_rounded_rect(layer, 0, 0, roi.shape[1] - 1, roi.shape[0] - 1, radius, BAND_BG_COLOR, -1)
+    cv2.addWeighted(layer, 0.78, roi, 0.22, 0.0, roi)
+    _draw_rounded_rect(roi, 0, 0, roi.shape[1] - 1, roi.shape[0] - 1, radius, DIVIDER_COLOR, 1)
+    cv2.putText(roi, ascii_text, (pad_x, pad_y + th), cv2.FONT_HERSHEY_SIMPLEX, cv_scale, TEXT_PRIMARY, cv_thick, cv2.LINE_AA)
+    if show_hand_legend and roi.shape[1] >= pad_x + tw + legend_extra:
+        cx = pad_x + tw + max(8, int(round(10 * s)))
+        cy_mid = roi.shape[0] // 2
+        for tag, col in (("L", HAND_COLORS[0]), ("R", HAND_COLORS[1])):
+            cv2.circle(roi, (cx + dot_r, cy_mid), dot_r, col, -1, cv2.LINE_AA)
+            cx += dot_r * 2 + 4
+            cv2.putText(roi, tag, (cx, pad_y + th), cv2.FONT_HERSHEY_SIMPLEX, cv_scale * 0.9, col, cv_thick, cv2.LINE_AA)
+            cx += max(14, int(round(18 * s)))
 
 
 def _download_video_address(address: str) -> tuple[Path, Path | None]:
@@ -2064,6 +3328,8 @@ def main() -> int:
     parser.add_argument("--max-frames", type=int, default=None, help="optional number of frames to render")
     parser.add_argument("--labels", type=Path, default=None,
                         help="AR label sidecar (ego-anno-ar-labels/v1) to draw time-synced in the caption band")
+    parser.add_argument("--activities", type=Path, default=None,
+                        help="optional AR activities JSON (anneal.ar.activities.v1); auto-discovered from sibling ar-activities.json when omitted")
     parser.add_argument("--timing-policy", choices=("pts", "cfr_verified"), default="pts",
                         help="label time mapping: container frame PTS (default) or verified-CFR index mapping")
     parser.add_argument("--world-up", type=str, default=None,
@@ -2093,14 +3359,21 @@ def main() -> int:
     frame_count = int(document["Metadata"]["帧数"])
     subtitles = document.get("字幕", [])
     sidecar = _load_labels(args.labels) if args.labels is not None else None
+    activities_items = None
+    if args.activities is not None:
+        activities_items = _load_activities(args.activities)
+    elif args.labels is not None:
+        sibling_activities = _labels_module().discover_sibling_activities(args.labels)
+        if sibling_activities is not None:
+            activities_items = _load_activities(sibling_activities)
+    label_prefix = ""
     if sidecar is None:
         label_segments = None
         label_notice = "AR labels: not provided"
-        label_prefix = "AR: "
     else:
         label_segments = sidecar["segments"]
         label_notice = None if label_segments else "AR labels: no labeled intervals"
-        label_prefix = "AR: " if sidecar["target_identity_sha256"] else "AR (unverified): "
+    timeline_tracks, resolved_label_segments = _build_timeline_tracks(label_segments, activities_items)
     if assets is None:
         assets = _load_assets_if_needed(args.mano_dir, joints, betas)
 
@@ -2134,7 +3407,8 @@ def main() -> int:
         output_fps = float(video_info["video_fps"]) if timestamp_aligned else anno_fps
         total_frames = int(video_info["video_count"]) if timestamp_aligned else frame_count
 
-        if is_vfr and label_segments is not None and args.timing_policy == "cfr_verified":
+        needs_label_time = label_segments is not None or bool(activities_items)
+        if is_vfr and needs_label_time and args.timing_policy == "cfr_verified":
             raise SystemExit(
                 "video is not constant-frame-rate; timing_policy=cfr_verified does not apply"
             )
@@ -2180,7 +3454,7 @@ def main() -> int:
         centers = np.where(pose_valid[:, None], poses[:, :3, 3], np.nan)
         # The observer track is solved offline from every valid camera pose and
         # every hand joint (sampled at anno_fps), so per-frame rendering only looks its view up.
-        world_cam_verts, _ = _build_cinema_camera(s=0.085)
+        world_cam_verts = _camera_frustum_hull()
         views, track = _follow_view_track(poses, pose_valid, joints, world_cam_verts, world_size[0], world_size[1],
                                           fps=anno_fps, world_up=world_up)
         if three_pane:
@@ -2200,15 +3474,24 @@ def main() -> int:
             cursor += 1
         # Labels and timestamp-aligned videos index by the full video's presentation
         # timeline: decoding starts at frame 0 even for a subrange render.
-        if (label_segments is not None or timestamp_aligned) and start > 0:
+        if (needs_label_time or timestamp_aligned) and start > 0:
             capture.set(cv2.CAP_PROP_POS_FRAMES, 0)
-        clock = _LabelClock(args.timing_policy) if (label_segments is not None and not is_vfr) else None
+        clock = _LabelClock(args.timing_policy) if (needs_label_time and not is_vfr) else None
         source_mesh_faces = 0
         world_mesh_faces = 0
         rendered = 0
+        total_duration_sec = max(0.0, float(total_frames - 1) / max(output_fps, 1e-6))
+        max_track_end = max(
+            (float(seg[1]) for trk in timeline_tracks for seg in trk["segments"]),
+            default=0.0,
+        )
+        timeline_duration_sec = max(float(total_frames) / max(output_fps, 1e-6), max_track_end, 1e-3)
 
         def _render_and_write(source_frame: np.ndarray, anno_index: int, out_frame_index: int,
-                              label_lines: list[str] | None) -> None:
+                              label_lines: list[str] | None,
+                              activity_lines: list[str] | None = None,
+                              current_time_sec: float | None = None,
+                              active_act_label: str | None = None) -> None:
             nonlocal source_mesh_faces, world_mesh_faces, cursor, rendered
             frame_joints: list[np.ndarray] = [joints[0][anno_index], joints[1][anno_index]]
             meshes: list[np.ndarray | None] = [None, None]
@@ -2228,13 +3511,13 @@ def main() -> int:
                     if meshes[side] is not None:
                         world_mesh_faces += len(assets.faces(side_name))
             else:
-                world = np.full((world_size[1], world_size[0], 3), BG, dtype=np.uint8)
-                cv2.putText(world, "camera pose unavailable", (20, 44), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 215, 255), 2, cv2.LINE_AA)
+                world = world_background.copy()
+                cv2.putText(world, "camera pose unavailable", (20, 68), cv2.FONT_HERSHEY_SIMPLEX, 0.65, HAND_COLORS[1], 2, cv2.LINE_AA)
 
             structured, narrative, cursor = _subtitle_for_frame(
                 subtitles, anno_index, cursor, cosmos=_is_cosmos(document)
             )
-            canvas = np.full((output_height, output_width, 3), 20, dtype=np.uint8)
+            canvas = np.full((output_height, output_width, 3), BAND_BG_COLOR, dtype=np.uint8)
             if three_pane:
                 x, y, w, h = crop
                 canvas[:pane_height, :overlay_rect[2]] = cv2.resize(
@@ -2244,21 +3527,43 @@ def main() -> int:
                          for side, name in ((0, "left"), (1, "right"))]
                 canvas[:pane_height, body_rect[0]:body_rect[0] + body_rect[2]] = body_pane.render(
                     anno_index, frame_joints, meshes, faces)
+                # Crisp 1px #25324A vertical dividers between the 3 panes.
                 for rect in (world_rect, body_rect):
-                    canvas[:pane_height, max(0, rect[0] - 1):rect[0] + 1] = 60
-                for rect, title in zip(layout["panes"], _THREE_PANE_TITLES):
-                    _draw_pane_title(canvas, rect[0], title, title_scale)
+                    canvas[:pane_height, rect[0]:rect[0] + 1] = DIVIDER_COLOR
+                for pane_idx, (rect, title) in enumerate(zip(layout["panes"], _THREE_PANE_TITLES)):
+                    _draw_pane_title(canvas, rect[0], title, title_scale, show_hand_legend=(pane_idx == 0))
             else:
                 canvas[:pane_height, :pane_width] = _resize_to_contain(source_frame, pane_width, pane_height)
                 canvas[:pane_height, pane_width:pane_width * 2] = world
-                title_size = max(30, int(round(pane_height * 0.043)))
-                left_title = "Hand joints overlay"
-                right_title = "Camera and hands: side-rear follow view"
-                _put_text_mixed(canvas, left_title, (24, 64), title_size, (255, 255, 255), 2)
-                _put_text_mixed(canvas, right_title, (pane_width + 24, 64), title_size, (255, 255, 255), 2)
+                canvas[:pane_height, pane_width:pane_width + 1] = DIVIDER_COLOR
+                two_scale = min(pane_height / _THREE_PANE_REF[1], output_width / _THREE_PANE_REF[0])
+                _draw_pane_title(canvas, 0, _THREE_PANE_TITLES[0], two_scale, show_hand_legend=True)
+                _draw_pane_title(canvas, pane_width, _THREE_PANE_TITLES[1], two_scale, show_hand_legend=False)
             _draw_projection_notice(canvas[:pane_height, :overlay_rect[2] if three_pane else pane_width], intrinsic)
-            _draw_subtitle(canvas, structured, narrative, out_frame_index, total_frames, band_height,
-                           label_lines=label_lines, label_notice=label_notice)
+            if activity_lines:
+                _draw_subtitle(canvas, structured, narrative, out_frame_index, total_frames, band_height,
+                               label_lines=label_lines, label_notice=label_notice,
+                               activity_lines=activity_lines)
+            else:
+                _draw_subtitle(canvas, structured, narrative, out_frame_index, total_frames, band_height,
+                               label_lines=label_lines, label_notice=label_notice)
+            display_time_sec = (
+                float(current_time_sec)
+                if current_time_sec is not None
+                else out_frame_index / max(output_fps, 1e-6)
+            )
+            if timeline_tracks:
+                _draw_band_timeline(
+                    canvas, band_height, timeline_tracks,
+                    display_time_sec, timeline_duration_sec,
+                    out_frame_index, total_frames, total_duration_sec,
+                    active_activity_label=active_act_label,
+                )
+            else:
+                _draw_band_timecode(
+                    canvas, band_height, display_time_sec,
+                    total_duration_sec, out_frame_index, total_frames,
+                )
             writer.write(canvas)
             rendered += 1
 
@@ -2294,11 +3599,34 @@ def main() -> int:
                     nxt = _read_next_src()
                 anno_index = min(frame_count - 1, max(0, int(round(t_out * anno_fps))))
                 label_lines = (
-                    _label_lines_for_frame(label_segments, t_out, label_prefix, output_width - 36)
+                    _label_lines_for_frame(resolved_label_segments, t_out, label_prefix, output_width - 36)
+                    if resolved_label_segments is not None
+                    else None
+                )
+                active_seg_indices = (
+                    _active_segment_indices(label_segments, t_out)
                     if label_segments is not None
                     else None
                 )
-                _render_and_write(curr[1].copy(), anno_index, out_idx, label_lines)
+                active_act_label = (
+                    _labels_module().active_activity(
+                        activities_items, t_out, active_segment_indices=active_seg_indices,
+                    )
+                    if activities_items
+                    else None
+                )
+                activity_lines = (
+                    _activity_lines_for_frame(
+                        activities_items, t_out, output_width - 36,
+                        active_segment_indices=active_seg_indices,
+                    )
+                    if activities_items
+                    else None
+                )
+                _render_and_write(
+                    curr[1].copy(), anno_index, out_idx, label_lines, activity_lines,
+                    current_time_sec=t_out, active_act_label=active_act_label,
+                )
             if stop == total_frames:
                 while nxt is not None:
                     nxt = _read_next_src()
@@ -2325,12 +3653,43 @@ def main() -> int:
                     label_time = clock.tick(capture, frame_index)
                     if frame_index < start:
                         continue
-                    label_lines = _label_lines_for_frame(label_segments, label_time, label_prefix, output_width - 36)
+                    label_lines = (
+                        _label_lines_for_frame(resolved_label_segments, label_time, label_prefix, output_width - 36)
+                        if resolved_label_segments is not None
+                        else None
+                    )
+                    active_seg_indices = (
+                        _active_segment_indices(label_segments, label_time)
+                        if label_segments is not None
+                        else None
+                    )
+                    active_act_label = (
+                        _labels_module().active_activity(
+                            activities_items, label_time, active_segment_indices=active_seg_indices,
+                        )
+                        if activities_items
+                        else None
+                    )
+                    activity_lines = (
+                        _activity_lines_for_frame(
+                            activities_items, label_time, output_width - 36,
+                            active_segment_indices=active_seg_indices,
+                        )
+                        if activities_items
+                        else None
+                    )
+                    frame_time_sec = label_time
                 else:
                     if frame_index < start:
                         continue
                     label_lines = None
-                _render_and_write(source, anno_index, frame_index, label_lines)
+                    activity_lines = None
+                    active_act_label = None
+                    frame_time_sec = frame_index / max(output_fps, 1e-6)
+                _render_and_write(
+                    source, anno_index, frame_index, label_lines, activity_lines,
+                    current_time_sec=frame_time_sec, active_act_label=active_act_label,
+                )
 
         expected_rendered = stop - start
         if rendered != expected_rendered:

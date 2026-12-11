@@ -627,9 +627,108 @@ def test_stdlib_only_isolated_import_and_module_entrypoint():
                "assert not any(m in sys.modules for m in ('app','fastapi','numpy','torch','cv2'));"
                "raise SystemExit(main(['--help']))", src]
     result = subprocess.run(command, capture_output=True, text=True, check=True)
-    assert "usage: ego-anno" in result.stdout
+    assert "usage: anneal" in result.stdout
+
+
+def test_anneal_brand_cli_prog_and_env_key_precedence(monkeypatch, capsys):
+    # 1. --version reports prog="anneal"
+    with pytest.raises(SystemExit) as ver_exc:
+        cli.main(["--version"])
+    assert ver_exc.value.code == 0
+    assert capsys.readouterr().out.strip() == f"anneal {ego_anno.__version__}"
+
+    # 2. Missing env keys raises error mentioning ANNEAL_API_KEY
+    monkeypatch.delenv("ANNEAL_API_KEY", raising=False)
+    monkeypatch.delenv("EGO_ANNO_API_KEY", raising=False)
+    with pytest.raises(ego_anno.ClientError, match="ANNEAL_API_KEY"):
+        ego_anno.EgoAnnoClient()
+
+    # 3. Primary ANNEAL_API_KEY works for both client and CLI
+    monkeypatch.setenv("ANNEAL_API_KEY", "anneal-primary-key")
+    assert ego_anno.EgoAnnoClient().api_key == "anneal-primary-key"
+    with mock.patch.object(cli, "EgoAnnoClient") as constructor:
+        constructor.return_value.status.return_value = {"status": "queued"}
+        assert cli.main(["status", JOB]) == 0
+        constructor.assert_called_once_with(
+            "anneal-primary-key", service_url="https://anneal.dex-gem.com", ca_file=None
+        )
+
+    # 4. ANNEAL_API_KEY takes precedence over legacy EGO_ANNO_API_KEY when both are set
+    monkeypatch.setenv("EGO_ANNO_API_KEY", "legacy-fallback-key")
+    assert ego_anno.EgoAnnoClient().api_key == "anneal-primary-key"
+    with mock.patch.object(cli, "EgoAnnoClient") as constructor:
+        constructor.return_value.status.return_value = {"status": "queued"}
+        assert cli.main(["status", JOB]) == 0
+        constructor.assert_called_once_with(
+            "anneal-primary-key", service_url="https://anneal.dex-gem.com", ca_file=None
+        )
+
+    # 5. Legacy EGO_ANNO_API_KEY fallback still works when ANNEAL_API_KEY is unset
+    monkeypatch.delenv("ANNEAL_API_KEY", raising=False)
+    assert ego_anno.EgoAnnoClient().api_key == "legacy-fallback-key"
+    with mock.patch.object(cli, "EgoAnnoClient") as constructor:
+        constructor.return_value.status.return_value = {"status": "queued"}
+        assert cli.main(["status", JOB]) == 0
+        constructor.assert_called_once_with(
+            "legacy-fallback-key", service_url="https://anneal.dex-gem.com", ca_file=None
+        )
+
+    # 6. --api-key rejection message mentions ANNEAL_API_KEY
+    with pytest.raises(SystemExit) as arg_exc:
+        cli.main(["status", JOB, "--api-key", "secret"])
+    assert arg_exc.value.code == 2
+    assert "ANNEAL_API_KEY" in capsys.readouterr().err
     metadata = tomllib.loads((Path(__file__).parents[1] / "pyproject.toml").read_text())
     assert metadata["project"]["scripts"]["ego-anno"] == "ego_anno.cli:main"
     assert metadata["project"]["scripts"]["anneal"] == "ego_anno.cli:main"
     assert metadata["project"]["dependencies"] == []
-    assert metadata["project"]["version"] == ego_anno.__version__ == "0.9.1"
+    assert metadata["project"]["version"] == ego_anno.__version__ == "0.9.2"
+
+
+def test_cli_help_omits_retired_server_render_subcommands(capsys):
+    with pytest.raises(SystemExit) as help_exc:
+        cli.main(["--help"])
+    assert help_exc.value.code == 0
+    help_text = capsys.readouterr().out
+    assert "request-render" not in help_text
+    assert "download-rendered" not in help_text
+    assert "render" in help_text
+    for retired in (["request-render", JOB], ["download-rendered", JOB]):
+        with pytest.raises(SystemExit) as err:
+            cli.main(retired)
+        assert err.value.code == 2
+
+
+@pytest.mark.parametrize(
+    "code",
+    ["annotation_render_unavailable", "render_disabled", "server_rendering_disabled"],
+)
+def test_download_rendered_503_render_unavailable_fails_fast_without_retry(code, network, tmp_path, capsys):
+    queues, opened = network
+    error_body = json.dumps({"error": {"code": code, "message": WEB_KEY + SIGNED_URL}}).encode()
+    queues["anneal.dex-gem.com"] = [Response(503, error_body)]
+    output = tmp_path / "preview.mp4"
+    output.write_bytes(b"existing")
+    with mock.patch.object(transport.time, "sleep") as sleep:
+        with pytest.raises(ego_anno.ClientError, match="anneal render") as failure:
+            ego_anno.EgoAnnoClient(WEB_KEY).download_rendered(JOB, output)
+    assert type(failure.value) is ego_anno.ClientError
+    assert failure.value.status == 503 and failure.value.code == code
+    assert "HTTP 503: " + code in str(failure.value)
+    sleep.assert_not_called()
+    assert len(opened) == 1
+    assert output.read_bytes() == b"existing"
+    captured = capsys.readouterr()
+    assert "retrying" not in captured.err
+    assert WEB_KEY not in str(failure.value) + captured.out + captured.err
+    assert SIGNED_URL not in str(failure.value) + captured.out + captured.err
+
+
+def test_rendering_surface_notice_omits_retired_server_render_commands(capsys):
+    from ego_anno.rendering import _surface_notice
+
+    _surface_notice(None)
+    notice = capsys.readouterr().out
+    assert "request-render" not in notice
+    assert "download-rendered" not in notice
+    assert "--mano-dir" in notice

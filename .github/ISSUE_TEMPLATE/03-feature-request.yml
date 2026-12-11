@@ -1,7 +1,9 @@
 name: Feature Request / 产品功能需求
 description: Suggest a new capability, format support, workflow improvement, or model requirement. / 提出新功能、数据格式支持、工作流改进或能力建议。
 title: "[Feature] "
-labels: ["triage", "type:feature"]
+labels:
+  - triage
+  - "type:feature"
 body:
   - type: dropdown
     id: area
@@ -14,14 +16,12 @@ body:
         - Other / 其他
     validations:
       required: true
-
   - type: textarea
     id: use_case
     attributes:
       label: Use case & problem to solve / 使用场景与想解决的问题
     validations:
       required: true
-
   - type: textarea
     id: proposal
     attributes:

@@ -9,6 +9,7 @@ import unittest
 class OfflineCliTests(unittest.TestCase):
     def test_render_errors_offline_without_asking_for_credentials(self):
         env = dict(os.environ)
+        env.pop("ANNEAL_API_KEY", None)
         env.pop("EGO_ANNO_API_KEY", None)
         with tempfile.TemporaryDirectory() as directory:
             process = subprocess.run([

@@ -1,46 +1,61 @@
-# ego-anno / anneal client 0.9.1
+# Anneal client 0.9.2
 
 > **Read-only release mirror**: This repository (`DexGEM-Lab/anneal-sdk`) is an automated read-only release mirror generated from Anneal's single-source SDK package.
 >
-> - Install wheel from GitHub Releases: `python3 -m pip install "https://github.com/DexGEM-Lab/anneal-sdk/releases/download/v0.9.1/ego_anno_client-0.9.1-py3-none-any.whl"`
+> - Install wheel from GitHub Releases: `python3 -m pip install "https://github.com/DexGEM-Lab/anneal-sdk/releases/download/v0.9.2/ego_anno_client-0.9.2-py3-none-any.whl"`
 > - Or clone and install: `git clone https://github.com/DexGEM-Lab/anneal-sdk.git && cd anneal-sdk && python3 -m pip install .`
+> - Feedback & support: [GitHub Issues](https://github.com/DexGEM-Lab/anneal-sdk/issues) on `DexGEM-Lab/anneal-sdk` is the official tracker for bugs, annotation/model quality feedback, and feature requests.
 > - See [`NOTICE.md`](./NOTICE.md) for mirror policy.
 
-Python 3.8+ SDK and CLI (`ego-anno` or its alias `anneal`) for **Anneal's unified E2E AR+DM annotation service** and local offline visualization.
+Python 3.8+ SDK and CLI (`anneal`, with legacy alias `ego-anno`) for **Anneal's unified E2E AR+DM annotation service** and local offline visualization.
 
-Every active account and Web API key with annotation credits uses this same service. Submission, IMU/metadata preflight, long-video chunking, polling, and artifact downloads use only the Python standard library; no private repository, Kit directory, or model/GPU dependency is required to submit. When system `ffmpeg` and `ffprobe` are on `PATH`, `ego-anno submit` automatically normalizes 5–120 fps (or VFR) videos to 15 fps CFR while leaving already-valid 15 fps CFR clips byte-identical (zero re-encoding); if `ffmpeg`/`ffprobe` are absent, submission falls back gracefully to uploading original bytes.
+Every active account and Web API key with annotation credits uses this same service. Submission, IMU/metadata preflight, long-video chunking, polling, and artifact downloads use only the Python standard library; no private repository, Kit directory, or model/GPU dependency is required to submit. When system `ffmpeg` and `ffprobe` are on `PATH`, `anneal submit` automatically normalizes 5–120 fps (or VFR) videos to 15 fps CFR while leaving already-valid 15 fps CFR clips byte-identical (zero re-encoding); if `ffmpeg`/`ffprobe` are absent, submission falls back gracefully to uploading original bytes.
 
 ## Install and authenticate
 
-Install the standalone Python package from the hosted release downloads (or from the public read-only GitHub mirror at **https://github.com/DexGEM-Lab/anneal-sdk**):
+Install the standalone Python package from the public GitHub repository (**https://github.com/DexGEM-Lab/anneal-sdk**) or from the hosted release downloads:
 
-### Direct wheel or source download (`https://anneal.dex-gem.com/client/v0.9.1/`)
+### From GitHub (recommended)
 
 ```bash
 # Core client (stdlib only, no numerical dependencies):
-python3 -m pip install "https://anneal.dex-gem.com/client/v0.9.1/ego_anno_client-0.9.1-py3-none-any.whl"
+python3 -m pip install "git+https://github.com/DexGEM-Lab/anneal-sdk.git@v0.9.2"
 
 # With optional offline visualization ([render]: numpy + opencv-python-headless):
-python3 -m pip install "ego-anno-client[render] @ https://anneal.dex-gem.com/client/v0.9.1/ego_anno_client-0.9.1-py3-none-any.whl"
-
-# Or install from the source tarball:
-python3 -m pip install "https://anneal.dex-gem.com/client/v0.9.1/ego_anno_client-0.9.1.tar.gz"
+python3 -m pip install "ego-anno-client[render] @ git+https://github.com/DexGEM-Lab/anneal-sdk.git@v0.9.2"
 ```
 
-Verify installation (both `ego-anno` and `anneal` invoke the same CLI):
+### Direct wheel or source download (`https://anneal.dex-gem.com/client/v0.9.2/`)
 
 ```bash
-ego-anno --version
-ego-anno --help
-anneal --help
+# Core client (stdlib only, no numerical dependencies):
+python3 -m pip install "https://anneal.dex-gem.com/client/v0.9.2/ego_anno_client-0.9.2-py3-none-any.whl"
+
+# With optional offline visualization ([render]: numpy + opencv-python-headless):
+python3 -m pip install "ego-anno-client[render] @ https://anneal.dex-gem.com/client/v0.9.2/ego_anno_client-0.9.2-py3-none-any.whl"
+
+# Or install from the source tarball:
+python3 -m pip install "https://anneal.dex-gem.com/client/v0.9.2/ego_anno_client-0.9.2.tar.gz"
 ```
 
-Create your account and API key at **https://anneal.dex-gem.com**. Set `EGO_ANNO_API_KEY` privately in your environment; the CLI prompts without echo if it is absent. Python also accepts `api_key=` explicitly. Never put an API key in command-line arguments, source code, configuration JSON, logs, chat, or a Git commit.
+Verify installation (`anneal` is the primary CLI; legacy alias `ego-anno` invokes the same entrypoint):
+
+```bash
+anneal --version
+anneal --help
+ego-anno --help
+```
+
+Create your account and API key at **https://anneal.dex-gem.com**. Set `ANNEAL_API_KEY` privately in your environment (`EGO_ANNO_API_KEY` is also supported as a legacy fallback); the CLI prompts without echo if neither is set. Python also accepts `api_key=` explicitly. Never put an API key in command-line arguments, source code, configuration JSON, logs, chat, or a Git commit.
+
+```bash
+export ANNEAL_API_KEY="<your-web-api-key>"
+```
 
 The default service is **https://anneal.dex-gem.com** with standard system CA and hostname verification. For an explicitly configured test service, pass a trusted CA file:
 
 ```bash
-ego-anno --url https://your-test-service.example --ca ./test-ca.pem status "$JOB_ID"
+anneal --url https://your-test-service.example --ca ./test-ca.pem status "$JOB_ID"
 ```
 
 ## Submit stereo or mono
@@ -56,35 +71,35 @@ Submit **5–120 fps** (CFR or VFR) clips whose duration yields **31–241 frame
 - **Mono**: single video in `--left`, optionally paired with `--intrinsics` (when omitted, the model uses a learned null camera token and produces 3D camera-frame hands and integrated head trajectory without 2D image-plane projection). Mono requires `DLC_MONO_ENABLED` on the target deployment (`422 input_mode_unavailable` if disabled).
 - **Optional head IMU (`--imu`, v0.9.0)**: pass a `wsyz-imu-npz/v1` `.npz` (primary) or `anneal-imu/v1` `.json` file (`≤ 16 MiB` compressed / `≤ 32 MiB` uncompressed). The SDK runs pure-stdlib local safety, zip-bomb, schema, gravity-unit, and timestamp preflight (zero `numpy`/`pickle` dependency) before upload. Server-side live IMU ingestion is capability-gated — query `client.capabilities()` (`GET /api/v1/annotation-jobs/capabilities`); deployments with IMU uploads disabled return `422 imu_not_supported`.
 - **Metadata preflight (`--strict-meta` / `meta_warnings`, v0.9.0)**: `submit` validates calibration, intrinsics, IMU summary, and duration locally before leasing, printing non-blocking `meta_warnings` to stderr (also recorded on `client.last_meta_warnings`). Pass `--strict-meta` to enforce strict calibration validation and fail closed on any metadata warning.
-- **Long-video `>16s` (`>241`-frame) auto-chunking (`--auto-chunk`, v0.9.0+; default overlap `31` in v0.9.1+)**: clips longer than 241 frames at 15 fps (~16.07 s) are rejected by default, or split automatically with `--auto-chunk` into overlapping `31..241`-frame 15 fps CFR windows (`--chunk-overlap-frames 1..31`, default `31`), slicing `wsyz-imu-npz/v1` IMU windows in lockstep and stitching per-chunk trajectories offline via `stitch_chunk_frame_series`.
+- **Long-video `>16s` (`>241`-frame) auto-chunking (`--auto-chunk`, v0.9.0+; default overlap `31` in v0.9.1+; IMU tail right-alignment in v0.9.2+)**: clips longer than 241 frames at 15 fps (~16.07 s) are rejected by default, or split automatically with `--auto-chunk` into overlapping `31..241`-frame 15 fps CFR windows (`--chunk-overlap-frames 1..31`, default `31`), slicing `wsyz-imu-npz/v1` IMU windows in lockstep and stitching per-chunk trajectories offline via `stitch_chunk_frame_series`. When `--imu` is attached, tail windows shorter than 61 frames (`< 4.0 s` at 15 fps) are automatically right-aligned to `[total_frames - 61, total_frames)` so every chunk satisfies IMU fusion calibration coverage (`has_imu=True` in `plan_video_chunks`). Recommended single-submission ceiling: **≤ 10 min / 600 s** (`9,001` frames at 15 fps, ~43 overlapping windows at the default 31-frame overlap; **~8 min / 500 s** when attaching 200 Hz IMU due to the 100,000-sample cap). Split longer recordings into ≤ 10-min batches; browser direct upload and `/try` remain single-window (`≤ 16.07 s` / `≤ 64 MiB`).
 - There are no legacy `--video`, `--prompt`, `--camera`, or DAG submission options.
 
 ```bash
 # Stereo submission (default; auto-normalizes 5..120 fps to 15 fps CFR):
-ego-anno submit --left ./left.mp4 --right ./right.mp4 \
+anneal submit --left ./left.mp4 --right ./right.mp4 \
   --calibration ./calibration.json --wait
 
 # Mono submission without camera intrinsics:
-ego-anno submit --input-mode mono --left ./clip.mp4 --wait
+anneal submit --input-mode mono --left ./clip.mp4 --wait
 
 # Mono submission with camera intrinsics JSON:
-ego-anno submit --input-mode mono --left ./clip.mp4 \
+anneal submit --input-mode mono --left ./clip.mp4 \
   --intrinsics ./intrinsics.json --wait
 
 # Stereo submission with optional head IMU (.npz or .json) and strict metadata preflight:
-ego-anno submit --left ./left.mp4 --right ./right.mp4 \
+anneal submit --left ./left.mp4 --right ./right.mp4 \
   --calibration ./calibration.json --imu ./head_imu.npz --strict-meta --wait
 
 # Long (>16s / >241 frames @15fps) video with automatic multi-window chunking:
-ego-anno submit --input-mode mono --left ./long_clip.mp4 \
+anneal submit --input-mode mono --left ./long_clip.mp4 \
   --intrinsics ./intrinsics.json --auto-chunk --wait
 # (--chunk-overlap-frames accepts 1..31; defaults to 31 frames)
 
 # Opt out of automatic 15 fps normalization (upload exact bytes as-is):
-ego-anno submit --input-mode mono --left ./clip_15fps.mp4 --no-normalize-fps
+anneal submit --input-mode mono --left ./clip_15fps.mp4 --no-normalize-fps
 
 # Keep auto-normalized 15 fps CFR MP4s locally:
-ego-anno submit --input-mode mono --left ./clip_60fps.mp4 \
+anneal submit --input-mode mono --left ./clip_60fps.mp4 \
   --save-normalized-dir ./normalized_clips
 ```
 
@@ -109,15 +124,15 @@ No uploaded video bytes pass through the Web API:
 Retries reuse the exact same files, params/intrinsics, `--task-id`, and `--idempotency-key`:
 
 ```bash
-ego-anno submit --left ./left.mp4 --right ./right.mp4 \
+anneal submit --left ./left.mp4 --right ./right.mp4 \
   --calibration ./calibration.json --idempotency-key "$UPLOAD_ID"
 ```
 
 After an interrupted finalize response, inspect or replay finalization without starting a new job:
 
 ```bash
-ego-anno upload-status "$UPLOAD_ID"
-ego-anno finalize "$UPLOAD_ID" --sha256 "$BODY_SHA256"
+anneal upload-status "$UPLOAD_ID"
+anneal finalize "$UPLOAD_ID" --sha256 "$BODY_SHA256"
 ```
 
 ## Poll and download results
@@ -125,20 +140,21 @@ ego-anno finalize "$UPLOAD_ID" --sha256 "$BODY_SHA256"
 All job status, listing, and artifact download commands accept the unified `annotation_job_id` (`$JOB_ID`):
 
 ```bash
-ego-anno status "$JOB_ID"
-ego-anno wait "$JOB_ID" --interval 10
+anneal status "$JOB_ID"
+anneal wait "$JOB_ID" --interval 10
 
-# One-shot download: e2e-receipt.json + dm-native-result.json + ar-wgo.json into a directory:
-ego-anno download "$JOB_ID" --all -o ./out_dir
+# One-shot download: e2e-receipt.json + dm-native-result.json + ar-wgo.json (+ optional ar-activities.json) into a directory:
+anneal download "$JOB_ID" --all -o ./out_dir
 
 # Or download the main receipt JSON only:
-ego-anno download "$JOB_ID" -o ./e2e-receipt.json
+anneal download "$JOB_ID" -o ./e2e-receipt.json
 
 # List and download individual artifacts by job_id (flat alias or receipt path):
-ego-anno results "$JOB_ID"
-ego-anno download-artifact "$JOB_ID" dm-native-result.json -o ./dm-native-result.json
-ego-anno download-artifact "$JOB_ID" ar-wgo.json -o ./ar-wgo.json
-ego-anno download-artifact "$JOB_ID" dm/native-result.json -o ./dm-native-result.json
+anneal results "$JOB_ID"
+anneal download-artifact "$JOB_ID" dm-native-result.json -o ./dm-native-result.json
+anneal download-artifact "$JOB_ID" ar-wgo.json -o ./ar-wgo.json
+anneal download-artifact "$JOB_ID" ar-activities.json -o ./ar-activities.json
+anneal download-artifact "$JOB_ID" dm/native-result.json -o ./dm-native-result.json
 ```
 
 `results` and `download-artifact` call `/api/v1/annotation-jobs/{job_id}/artifacts` and `/api/v1/annotation-jobs/{job_id}/artifacts/{name}` (returning a credential-free 307 COS grant verified against expected byte count and SHA-256 before atomic replacement). If you pass a legacy `$UPLOAD_ID` or talk to an older server without `/artifacts`, the SDK falls back gracefully to `/uploads/{upload_id}/results`.
@@ -153,7 +169,7 @@ from ego_anno import (
     stitch_chunk_frame_series,
 )
 
-client = EgoAnnoClient()  # reads EGO_ANNO_API_KEY
+client = EgoAnnoClient()  # reads ANNEAL_API_KEY (or legacy EGO_ANNO_API_KEY)
 
 # Optional: inspect server capabilities (e.g., IMU upload gating, chunk overlap bounds)
 caps = client.capabilities()
@@ -178,19 +194,27 @@ files = client.download_all(job_id, "./out_dir")
 # stitched = stitch_chunk_frame_series([ChunkResult(w, frames) for w, frames in ...])
 ```
 
-## Local native rendering (`dm-native-result.json` + `ar-wgo.json`)
+## Local native rendering (`dm-native-result.json` + `ar-wgo.json` + optional `ar-activities.json`)
 
-With the `[render]` extra (`numpy`, `opencv-python-headless`) and system `ffmpeg` (`libx264`) on `PATH`, you can render downloaded `cosmos-handhead-window/v1` (`dm-native-result.json`) and raw `ar-wgo.json` artifacts directly offline:
+With the `[render]` extra (`numpy`, `opencv-python-headless`) and system `ffmpeg` (`libx264`) on `PATH`, you can render downloaded `cosmos-handhead-window/v1` (`dm-native-result.json`), raw `ar-wgo.json`, and optional `ar-activities.json` artifacts directly offline using the **v0.9.2 Gallery-aligned three-pane renderer**:
 
 ```bash
-# Render downloaded DM native result + AR WGO captions against the submitted video:
-ego-anno render \
+# Render downloaded DM native result + AR WGO captions (auto-discovers sibling ar-activities.json):
+anneal render \
   --result ./out_dir/dm-native-result.json \
   --video ./clip.mp4 \
   --labels ./out_dir/ar-wgo.json \
   -o ./preview.mp4
 
-# Equivalent using the anneal alias and two-pane layout:
+# Explicitly specify ar-activities.json (or pass --mano-dir for MANO hand surfaces + 21-joint skeleton):
+anneal render \
+  --result ./out_dir/dm-native-result.json \
+  --video ./clip.mp4 \
+  --labels ./out_dir/ar-wgo.json \
+  --activities ./out_dir/ar-activities.json \
+  -o ./preview-activities.mp4
+
+# Two-pane layout:
 anneal render \
   --result ./out_dir/dm-native-result.json \
   --video ./clip.mp4 \
@@ -199,15 +223,16 @@ anneal render \
   -o ./preview-2pane.mp4
 ```
 
-Key native rendering behaviors:
+Key native rendering behaviors (v0.9.2):
 
+- **Gallery-aligned 3-pane layout (`1920×1080`, default)**: matches the Anneal website Gallery visual style — egocentric RGB overlay with MANO surface + 21-joint skeleton, unified Z-depth 3D camera trajectory & upper-body pane, and a 3-track segmented **Activity / Left / Right** timeline with L/R carry-over resolution.
 - **Original-FPS local rendering**: `--video` accepts either the 15 fps CFR clip (exact 1:1 frame mapping) or your original arbitrary-FPS video (e.g., 24/30/60 fps) with matching resolution and duration. For arbitrary-FPS videos, each decoded frame's timestamp maps to the nearest 15 Hz annotation frame while keeping `ar-wgo.json` captions synced in real seconds and writing the output MP4 at the source video's FPS.
 - **Auto-extracted intrinsics**: When `receipt.camera.camera_known` is `true`, `source_K` and `source_size_wh` are read automatically from `dm-native-result.json` (you can still pass `--camera ./camera.json` to override). When `camera_known` is `false` (mono without intrinsics) and `--camera` is omitted, 2D source overlay is skipped cleanly while full 3D world hands, camera trajectory, video, and AR captions still render.
-- **Native AR labels**: `--labels` accepts both raw `ar-wgo.json` arrays (`[{"start_sec": 0.0, "end_sec": 1.0, "subtask": "..."}, ...]`) and legacy `ego-anno-ar-labels/v1` sidecars.
+- **Native AR labels & activities**: `--labels` accepts both raw `ar-wgo.json` arrays (`[{"start_sec": 0.0, "end_sec": 1.0, "subtask": "..."}, ...]`) and legacy `ego-anno-ar-labels/v1` sidecars. Optional `--activities` accepts `ar-activities.json` (`anneal.ar.activities.v1`) and is auto-discovered from a sibling `ar-activities.json` next to `--labels` when omitted.
 - **Real frame count authority**: Frame and action counts are always read from top-level `num_frames` and `len(action)` — never from `receipt.num_frames` (which stays `241` on padded stereo clips).
-- **Hand surfaces vs. skeletons**: Licensed MANO assets are not distributed with this SDK; without `--mano-dir` the renderer draws 21-joint skeletons. Supply licensed `--mano-dir` (`HAND_LEFT.pkl` + `HAND_RIGHT.pkl`) for fitted MANO hand surfaces. Body completion is unavailable because the model predicts camera pose and hand joints only.
+- **Hand surfaces vs. skeletons**: Licensed MANO assets are not distributed with this SDK; without `--mano-dir` the renderer draws 21-joint skeletons. Supply licensed `--mano-dir` (`HAND_LEFT.pkl` + `HAND_RIGHT.pkl`) for fitted MANO hand surfaces overlaid with 21-joint skeletons. Body completion is unavailable because the model predicts camera pose and hand joints only.
 
-Historical `cosmos-e2e-result/v1`, `cosmos-e2e-result/v2`, and `ego.annotation.product_json.v3` result files remain supported by `ego-anno render`.
+Historical `cosmos-e2e-result/v1`, `cosmos-e2e-result/v2`, and `ego.annotation.product_json.v3` result files remain supported by `anneal render`.
 
 ## Output format: `cosmos-handhead-window/v1` (156-D action vector)
 

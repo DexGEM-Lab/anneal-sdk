@@ -1,5 +1,7 @@
 """Submit/retrieve annotations; optional extras add offline visualization."""
 from .chunking import (
+    IMU_MIN_CHUNK_FRAMES,
+    IMU_MIN_CHUNK_SECONDS,
     ChunkResult,
     ChunkWindow,
     ChunkingError,
@@ -23,7 +25,7 @@ from .meta_validation import (
 )
 from .transport import ClientError, PinError, RetryableError
 
-__version__ = "0.9.1"
+__version__ = "0.9.2"
 
 __all__ = [
     "ChunkResult",
@@ -31,6 +33,8 @@ __all__ = [
     "ChunkingError",
     "ClientError",
     "EgoAnnoClient",
+    "IMU_MIN_CHUNK_FRAMES",
+    "IMU_MIN_CHUNK_SECONDS",
     "ImuValidationError",
     "MediaNormalizationError",
     "MetaPreflightResult",

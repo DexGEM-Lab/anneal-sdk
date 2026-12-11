@@ -126,6 +126,46 @@ def test_download_all_fetches_receipt_and_all_listed_artifacts(network, tmp_path
     assert (out_dir / "ar-wgo.json").read_bytes() == ar
 
 
+def test_download_all_includes_optional_ar_activities_when_listed(network, tmp_path):  # noqa: F811 — imported pytest fixture
+    queues, opened = network
+    receipt = b'{"schema":"cosmos-kit-e2e-receipt/v1","status":"succeeded"}'
+    dm = b'{"schema":"cosmos-handhead-window/v1"}'
+    ar = b'[{"start_sec":0,"end_sec":1,"subtask":"fold"}]'
+    act = b'{"schema":"anneal.ar.activities.v1","grammar":"hier_linear_v1","activities":[{"label":"fold cloth","start_sec":0.0,"end_sec":1.0,"segment_start":0,"segment_end":0}],"raw_text":""}'
+    receipt_sha = hashlib.sha256(receipt).hexdigest()
+    dm_sha = hashlib.sha256(dm).hexdigest()
+    ar_sha = hashlib.sha256(ar).hexdigest()
+    act_sha = hashlib.sha256(act).hexdigest()
+    listing = {
+        "job_id": JOB,
+        "upload_id": IDEM,
+        "files": [
+            {"name": "dm-native-result.json", "path": "dm/native-result.json", "bytes": len(dm), "sha256": dm_sha},
+            {"name": "ar-wgo.json", "path": "ar/wgo.json", "bytes": len(ar), "sha256": ar_sha},
+            {"name": "ar-activities.json", "path": "ar/activities.json", "bytes": len(act), "sha256": act_sha},
+        ],
+    }
+    queues["anneal.dex-gem.com"] = [
+        Response(307, headers={"Location": DOWNLOAD_URL, "X-Content-Bytes": str(len(receipt)), "X-Content-Sha256": receipt_sha}),
+        Response(200, json.dumps(listing).encode()),
+        Response(307, headers={"Location": DOWNLOAD_URL, "X-Content-Bytes": str(len(dm)), "X-Content-Sha256": dm_sha}),
+        Response(307, headers={"Location": DOWNLOAD_URL, "X-Content-Bytes": str(len(ar)), "X-Content-Sha256": ar_sha}),
+        Response(307, headers={"Location": DOWNLOAD_URL, "X-Content-Bytes": str(len(act)), "X-Content-Sha256": act_sha}),
+    ]
+    queues[COS_HOST] = [
+        Response(200, receipt, length=len(receipt)),
+        Response(200, dm, length=len(dm)),
+        Response(200, ar, length=len(ar)),
+        Response(200, act, length=len(act)),
+    ]
+    out_dir = tmp_path / "bundle_act"
+    files = ego_anno.EgoAnnoClient(WEB_KEY).download_all(JOB, str(out_dir))
+    assert set(files) == {"e2e-receipt.json", "dm-native-result.json", "ar-wgo.json", "ar-activities.json"}
+    assert (out_dir / "ar-activities.json").read_bytes() == act
+    api_requests = [conn.writes[0] for host, conn, _ in opened if host == "anneal.dex-gem.com"]
+    assert ("request", "GET", f"/api/v1/annotation-jobs/{JOB}/artifacts/ar-activities.json") in api_requests
+
+
 def test_cli_intrinsics_and_download_all_wiring(monkeypatch):
     monkeypatch.setenv("EGO_ANNO_API_KEY", WEB_KEY)
     with mock.patch.object(cli, "EgoAnnoClient") as constructor:
@@ -176,7 +216,6 @@ def test_every_cli_example_in_readme_parses_cleanly(monkeypatch):
         inst.results.return_value = {"files": [], "next": ""}
         inst.upload_status.return_value = {"status": "succeeded"}
         inst.finalize_upload.return_value = {"annotation_job_id": env_subs["$JOB_ID"]}
-        inst.request_render.return_value = {"status": "queued"}
         for tokens in commands:
             argv = [env_subs.get(tok, tok) for tok in tokens[1:]]
             if argv in (["--help"], ["--version"], ["-V"]):
