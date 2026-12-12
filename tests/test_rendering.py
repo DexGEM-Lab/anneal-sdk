@@ -711,12 +711,12 @@ class DagResultTests(unittest.TestCase):
         self.assertIsNone(rendering._result_schema({"Metadata": {}}))
         self.assertEqual(rendering.SUPPORTED_SCHEMAS,
                          ("cosmos-e2e-result/v1", "cosmos-e2e-result/v2", "cosmos-handhead-window/v1",
-                          "ego.annotation.product_json.v3"))
+                          "anneal.motion.v2", "ego.annotation.product_json.v3"))
 
     def test_unsupported_schema_names_every_documented_result(self):
         self.document = {"schema": "ego.annotation.product_json.v4"}
         self.write()
-        self.rejected("accepts cosmos-e2e-result/v1 or cosmos-e2e-result/v2 or cosmos-handhead-window/v1 or ego.annotation.product_json.v3")
+        self.rejected("accepts cosmos-e2e-result/v1 or cosmos-e2e-result/v2 or cosmos-handhead-window/v1 or anneal.motion.v2 or ego.annotation.product_json.v3")
 
     def test_metadata_must_carry_the_dag_schema(self):
         # A top-level schema selects the reader; Metadata.schema is the DAG's

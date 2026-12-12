@@ -679,10 +679,10 @@ def test_anneal_brand_cli_prog_and_env_key_precedence(monkeypatch, capsys):
     assert arg_exc.value.code == 2
     assert "ANNEAL_API_KEY" in capsys.readouterr().err
     metadata = tomllib.loads((Path(__file__).parents[1] / "pyproject.toml").read_text())
-    assert metadata["project"]["scripts"]["ego-anno"] == "ego_anno.cli:main"
-    assert metadata["project"]["scripts"]["anneal"] == "ego_anno.cli:main"
+    assert metadata["project"]["scripts"]["ego-anno"] == "anneal.cli:main"
+    assert metadata["project"]["scripts"]["anneal"] == "anneal.cli:main"
     assert metadata["project"]["dependencies"] == []
-    assert metadata["project"]["version"] == ego_anno.__version__ == "0.9.3"
+    assert metadata["project"]["version"] == ego_anno.__version__ == "1.0.0"
 
 
 def test_cli_help_omits_retired_server_render_subcommands(capsys):

@@ -1,0 +1,400 @@
+"""Stdlib-only client for Anneal Public API v2 (frozen RFC v3 contract)."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import mimetypes
+import time
+import urllib.parse
+from pathlib import Path
+from typing import Any
+
+from .transport import (
+    SERVICE_URL,
+    ClientError,
+    RetryableError,
+    check_response,
+    connect,
+    headers,
+)
+
+TERMINAL_V2_STATUSES = frozenset({"succeeded", "failed", "canceled"})
+
+
+def _guess_content_type(path: Path, role: str) -> str:
+    if role == "calibration":
+        return "application/json"
+    if role == "imu":
+        return "application/json" if path.suffix.lower() == ".json" else "application/octet-stream"
+    guessed, _ = mimetypes.guess_type(path.name)
+    return guessed or "video/mp4"
+
+
+def _parse_json_body(raw: bytes, *, context: str) -> Any:
+    try:
+        return json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError) as exc:
+        raise ClientError(f"{context}: invalid JSON response ({exc})") from None
+
+
+class V2Client:
+    """Contract-first client for ``/api/v2/*`` endpoints."""
+
+    def __init__(
+        self,
+        api_key: str,
+        *,
+        url: str = SERVICE_URL,
+        ca: str | None = None,
+        timeout: float = 120.0,
+    ) -> None:
+        self.api_key = api_key
+        self.url = url.rstrip("/")
+        self.ca = ca
+        self.timeout = timeout
+
+    def _request_raw(
+        self,
+        method: str,
+        path: str,
+        *,
+        body: bytes | None = None,
+        content_type: str | None = None,
+        extra_headers: dict[str, str] | None = None,
+        expected: tuple[int, ...] = (200,),
+        authenticated: bool = True,
+        target_url: str | None = None,
+    ) -> tuple[int, bytes, dict[str, str]]:
+        origin = self.url
+        req_path = path
+        if target_url is not None:
+            parsed = urllib.parse.urlsplit(target_url)
+            if parsed.scheme and parsed.netloc:
+                origin = f"{parsed.scheme}://{parsed.netloc}"
+                req_path = parsed.path + (f"?{parsed.query}" if parsed.query else "")
+            else:
+                req_path = target_url
+        conn = connect(origin, ca_file=self.ca)
+        try:
+            req_headers: dict[str, str] = {}
+            if content_type is not None:
+                req_headers["Content-Type"] = content_type
+            if body is not None:
+                req_headers["Content-Length"] = str(len(body))
+            if extra_headers:
+                req_headers.update(extra_headers)
+            headers(
+                conn,
+                method,
+                req_path,
+                self.api_key if authenticated else None,
+                extra=req_headers,
+            )
+            if body is not None:
+                conn.send(body)
+            resp = conn.getresponse()
+            resp_headers = {k.lower(): v for k, v in resp.getheaders()}
+            if resp.status == 429:
+                raw = resp.read()
+                retry_after = resp_headers.get("retry-after", "5")
+                raise RetryableError(
+                    f"HTTP 429 rate limited (Retry-After: {retry_after}s): {raw.decode('utf-8', 'replace')[:300]}",
+                    status=429,
+                    code="rate_limited",
+                )
+            if resp.status not in expected:
+                check_response(resp, expected[0])
+            raw = resp.read()
+            return resp.status, raw, resp_headers
+        finally:
+            conn.close()
+
+    def _request_json(
+        self,
+        method: str,
+        path: str,
+        *,
+        payload: dict[str, Any] | None = None,
+        extra_headers: dict[str, str] | None = None,
+        expected: tuple[int, ...] = (200,),
+        authenticated: bool = True,
+    ) -> Any:
+        body = (
+            json.dumps(payload, separators=(",", ":"), allow_nan=False).encode("utf-8")
+            if payload is not None
+            else None
+        )
+        _, raw, _ = self._request_raw(
+            method,
+            path,
+            body=body,
+            content_type="application/json" if body is not None else None,
+            extra_headers=extra_headers,
+            expected=expected,
+            authenticated=authenticated,
+        )
+        return _parse_json_body(raw, context=f"{method} {path}")
+
+    def capabilities(self) -> dict[str, Any]:
+        return self._request_json("GET", "/api/v2/capabilities", authenticated=False)
+
+    def create_upload(
+        self,
+        camera_mode: str,
+        files: list[dict[str, Any]],
+    ) -> dict[str, Any]:
+        return self._request_json(
+            "POST",
+            "/api/v2/uploads",
+            payload={"camera_mode": camera_mode, "files": files},
+            expected=(201,),
+        )
+
+    def upload_file(
+        self,
+        put_url: str,
+        data: bytes,
+        *,
+        content_type: str,
+        extra_headers: dict[str, str] | None = None,
+    ) -> dict[str, Any]:
+        parsed_target = urllib.parse.urlsplit(put_url)
+        parsed_origin = urllib.parse.urlsplit(self.url)
+        same_origin = (
+            not parsed_target.netloc
+            or parsed_target.netloc.lower() == parsed_origin.netloc.lower()
+        )
+        _, raw, _ = self._request_raw(
+            "PUT",
+            put_url,
+            body=data,
+            content_type=content_type,
+            extra_headers=extra_headers,
+            expected=(200, 201, 204),
+            authenticated=same_origin,
+            target_url=put_url,
+        )
+        if not raw:
+            return {"status": "uploaded", "size_bytes": len(data)}
+        try:
+            return json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError):
+            return {"status": "uploaded", "size_bytes": len(data)}
+
+    def complete_upload(
+        self,
+        upload_id: str,
+        *,
+        etags: dict[str, str] | None = None,
+    ) -> dict[str, Any]:
+        payload = {"etags": etags} if etags else {}
+        return self._request_json(
+            "POST",
+            f"/api/v2/uploads/{upload_id}/complete",
+            payload=payload,
+            expected=(200,),
+        )
+
+    def create_job(
+        self,
+        upload_id: str,
+        *,
+        include_world_joints: bool = False,
+        metadata: dict[str, Any] | None = None,
+        webhook_id: str | None = None,
+        idempotency_key: str | None = None,
+    ) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "upload_id": upload_id,
+            "outputs": {"include_world_joints": bool(include_world_joints)},
+        }
+        if metadata is not None:
+            payload["metadata"] = metadata
+        if webhook_id is not None:
+            payload["webhook_id"] = webhook_id
+        extra = {"Idempotency-Key": idempotency_key} if idempotency_key else None
+        return self._request_json(
+            "POST",
+            "/api/v2/jobs",
+            payload=payload,
+            extra_headers=extra,
+            expected=(202, 200),
+        )
+
+    def get_job(self, job_id: str) -> dict[str, Any]:
+        return self._request_json("GET", f"/api/v2/jobs/{job_id}", expected=(200,))
+
+    def list_jobs(
+        self,
+        *,
+        limit: int = 20,
+        cursor: str | None = None,
+        status: str | None = None,
+    ) -> dict[str, Any]:
+        params: dict[str, str] = {"limit": str(limit)}
+        if cursor:
+            params["cursor"] = cursor
+        if status:
+            params["status"] = status
+        qs = urllib.parse.urlencode(params)
+        return self._request_json("GET", f"/api/v2/jobs?{qs}", expected=(200,))
+
+    def batch_status(self, job_ids: list[str]) -> dict[str, Any]:
+        return self._request_json(
+            "POST",
+            "/api/v2/jobs/batch-status",
+            payload={"job_ids": list(job_ids)},
+            expected=(200,),
+        )
+
+    def cancel_job(self, job_id: str) -> dict[str, Any]:
+        return self._request_json("POST", f"/api/v2/jobs/{job_id}/cancel", expected=(200,))
+
+    def wait_job(
+        self,
+        job_id: str,
+        *,
+        interval: float = 5.0,
+        timeout: float = 3600.0,
+    ) -> dict[str, Any]:
+        deadline = time.monotonic() + timeout
+        while True:
+            job = self.get_job(job_id)
+            if job.get("status") in TERMINAL_V2_STATUSES:
+                return job
+            if time.monotonic() >= deadline:
+                raise ClientError(f"Timed out waiting for job {job_id} (last status: {job.get('status')})")
+            time.sleep(max(0.2, interval))
+
+    def download_motion(
+        self,
+        job_id: str,
+        *,
+        output_format: str = "json",
+        include_world_joints: bool | None = None,
+    ) -> dict[str, Any] | bytes:
+        params: dict[str, str] = {"format": output_format}
+        if include_world_joints is not None:
+            params["include_world_joints"] = "true" if include_world_joints else "false"
+        qs = urllib.parse.urlencode(params)
+        _, raw, _ = self._request_raw(
+            "GET",
+            f"/api/v2/jobs/{job_id}/outputs/motion?{qs}",
+            expected=(200,),
+        )
+        if output_format == "npz":
+            return raw
+        return _parse_json_body(raw, context="download_motion")
+
+    def download_semantics(self, job_id: str) -> dict[str, Any]:
+        return self._request_json(
+            "GET", f"/api/v2/jobs/{job_id}/outputs/semantics", expected=(200,)
+        )
+
+    def download_receipt(self, job_id: str) -> dict[str, Any]:
+        return self._request_json(
+            "GET", f"/api/v2/jobs/{job_id}/outputs/receipt", expected=(200,)
+        )
+
+    def create_batch(
+        self,
+        items: list[dict[str, Any]],
+        *,
+        metadata: dict[str, Any] | None = None,
+        webhook_id: str | None = None,
+    ) -> dict[str, Any]:
+        payload: dict[str, Any] = {"items": items}
+        if metadata is not None:
+            payload["metadata"] = metadata
+        if webhook_id is not None:
+            payload["webhook_id"] = webhook_id
+        return self._request_json("POST", "/api/v2/batches", payload=payload, expected=(202, 200))
+
+    def get_batch(self, batch_id: str) -> dict[str, Any]:
+        return self._request_json("GET", f"/api/v2/batches/{batch_id}", expected=(200,))
+
+    def create_webhook(self, url: str, events: list[str]) -> dict[str, Any]:
+        return self._request_json(
+            "POST",
+            "/api/v2/webhooks",
+            payload={"url": url, "events": events},
+            expected=(201,),
+        )
+
+    def list_webhooks(self) -> dict[str, Any]:
+        return self._request_json("GET", "/api/v2/webhooks", expected=(200,))
+
+    def delete_webhook(self, webhook_id: str) -> None:
+        self._request_raw("DELETE", f"/api/v2/webhooks/{webhook_id}", expected=(204,))
+
+    def submit(
+        self,
+        video_path: str | Path,
+        *,
+        right_path: str | Path | None = None,
+        calibration_path: str | Path | None = None,
+        imu_path: str | Path | None = None,
+        include_world_joints: bool = False,
+        metadata: dict[str, Any] | None = None,
+        webhook_id: str | None = None,
+        idempotency_key: str | None = None,
+        wait: bool = False,
+        poll_interval: float = 5.0,
+    ) -> dict[str, Any]:
+        """High-level v2 submit: upload source file(s), finalize lease, create job, optionally wait."""
+        left_p = Path(video_path)
+        camera_mode = "stereo" if right_path is not None else "monocular"
+        file_entries: list[tuple[str, Path, bytes, str]] = []
+        role_paths: list[tuple[str, Path | None]] = [
+            ("video_left", left_p),
+            ("video_right", Path(right_path) if right_path is not None else None),
+            ("calibration", Path(calibration_path) if calibration_path is not None else None),
+            ("imu", Path(imu_path) if imu_path is not None else None),
+        ]
+        specs: list[dict[str, Any]] = []
+        for role, path_obj in role_paths:
+            if path_obj is None:
+                continue
+            if role == "calibration" and camera_mode == "monocular":
+                from .client import load_intrinsics
+
+                normalized_intr = load_intrinsics(path_obj)
+                data = json.dumps(
+                    normalized_intr, separators=(",", ":"), allow_nan=False
+                ).encode("utf-8")
+            else:
+                data = path_obj.read_bytes()
+            ctype = _guess_content_type(path_obj, role)
+            file_entries.append((role, path_obj, data, ctype))
+            specs.append(
+                {
+                    "role": role,
+                    "filename": path_obj.name,
+                    "content_type": ctype,
+                    "size_bytes": len(data),
+                    "sha256": hashlib.sha256(data).hexdigest(),
+                }
+            )
+
+        lease = self.create_upload(camera_mode, specs)
+        targets_by_role = {t["role"]: t for t in lease["targets"]}
+        for role, _, data, ctype in file_entries:
+            target = targets_by_role[role]
+            self.upload_file(
+                target["url"],
+                data,
+                content_type=ctype,
+                extra_headers=target.get("headers"),
+            )
+        self.complete_upload(lease["upload_id"])
+        job = self.create_job(
+            lease["upload_id"],
+            include_world_joints=include_world_joints,
+            metadata=metadata,
+            webhook_id=webhook_id,
+            idempotency_key=idempotency_key,
+        )
+        if wait:
+            return self.wait_job(job["job_id"], interval=poll_interval)
+        return job

@@ -1,15 +1,15 @@
-# Anneal client 0.9.3
+# Anneal client 1.0.0
 
 > **Read-only release mirror**: This repository (`DexGEM-Lab/anneal-sdk`) is an automated read-only release mirror generated from Anneal's single-source SDK package.
 >
-> - Install wheel from GitHub Releases: `python3 -m pip install "https://github.com/DexGEM-Lab/anneal-sdk/releases/download/v0.9.3/ego_anno_client-0.9.3-py3-none-any.whl"`
+> - Install wheel from GitHub Releases: `python3 -m pip install "https://github.com/DexGEM-Lab/anneal-sdk/releases/download/v1.0.0/anneal-1.0.0-py3-none-any.whl"`
 > - Or clone and install: `git clone https://github.com/DexGEM-Lab/anneal-sdk.git && cd anneal-sdk && python3 -m pip install .`
 > - Feedback & support: [GitHub Issues](https://github.com/DexGEM-Lab/anneal-sdk/issues) on `DexGEM-Lab/anneal-sdk` is the official tracker for bugs, annotation/model quality feedback, and feature requests.
 > - See [`NOTICE.md`](./NOTICE.md) for mirror policy.
 
-Python 3.8+ SDK and CLI (`anneal`, with legacy alias `ego-anno`) for **Anneal's unified E2E AR+DM annotation service** and local offline visualization.
+Python 3.8+ SDK (`import anneal`) and CLI (`anneal`, with legacy alias `ego-anno`) for **Anneal Public API v2** (and backward-compatible v1) egocentric 3D hand motion, camera trajectory, and hierarchical semantic annotation, plus local offline visualization.
 
-Every active account and Web API key with annotation credits uses this same service. Submission, IMU/metadata preflight, long-video chunking, polling, and artifact downloads use only the Python standard library; no private repository, Kit directory, or model/GPU dependency is required to submit. When system `ffmpeg` and `ffprobe` are on `PATH`, `anneal submit` automatically normalizes 5–120 fps (or VFR) videos to 15 fps CFR while leaving already-valid 15 fps CFR clips within the 64 MiB upload limit byte-identical (zero re-encoding); if `ffmpeg`/`ffprobe` are absent, submission falls back gracefully to uploading original bytes.
+Every active account and API key with annotation credits uses this same service. Submission, IMU/metadata preflight, polling, cancellation, and artifact downloads use only the Python standard library; no private repository or model/GPU dependency is required to submit.
 
 ## Install and authenticate
 
@@ -19,23 +19,42 @@ Install the standalone Python package from the public GitHub repository (**https
 
 ```bash
 # Core client (stdlib only, no numerical dependencies):
-python3 -m pip install "git+https://github.com/DexGEM-Lab/anneal-sdk.git@v0.9.3"
+python3 -m pip install "git+https://github.com/DexGEM-Lab/anneal-sdk.git@v1.0.0"
 
 # With optional offline visualization ([render]: numpy + opencv-python-headless):
-python3 -m pip install "ego-anno-client[render] @ git+https://github.com/DexGEM-Lab/anneal-sdk.git@v0.9.3"
+python3 -m pip install "anneal[render] @ git+https://github.com/DexGEM-Lab/anneal-sdk.git@v1.0.0"
 ```
 
-### Direct wheel or source download (`https://anneal.dex-gem.com/client/v0.9.3/`)
+### Direct wheel or source download (`https://anneal.dex-gem.com/client/v1.0.0/`)
 
 ```bash
 # Core client (stdlib only, no numerical dependencies):
-python3 -m pip install "https://anneal.dex-gem.com/client/v0.9.3/ego_anno_client-0.9.3-py3-none-any.whl"
+python3 -m pip install "https://anneal.dex-gem.com/client/v1.0.0/anneal-1.0.0-py3-none-any.whl"
 
 # With optional offline visualization ([render]: numpy + opencv-python-headless):
-python3 -m pip install "ego-anno-client[render] @ https://anneal.dex-gem.com/client/v0.9.3/ego_anno_client-0.9.3-py3-none-any.whl"
+python3 -m pip install "anneal[render] @ https://anneal.dex-gem.com/client/v1.0.0/anneal-1.0.0-py3-none-any.whl"
 
 # Or install from the source tarball:
-python3 -m pip install "https://anneal.dex-gem.com/client/v0.9.3/ego_anno_client-0.9.3.tar.gz"
+python3 -m pip install "https://anneal.dex-gem.com/client/v1.0.0/anneal-1.0.0.tar.gz"
+```
+
+### Quick Start (API v2)
+
+```python
+import anneal
+
+client = anneal.Client()  # reads ANNEAL_API_KEY
+job = client.submit_v2("clip.mp4", include_world_joints=True, wait=True)
+motion = client.v2.download_motion(job["job_id"], output_format="json")
+motion_npz = client.v2.download_motion(job["job_id"], output_format="npz")
+semantics = client.v2.download_semantics(job["job_id"])
+receipt = client.v2.download_receipt(job["job_id"])
+```
+
+```bash
+anneal v2 submit clip.mp4 --wait
+anneal v2 download <job_id> -o ./out --format json
+anneal render --result ./out/motion.json --labels ./out/semantics.json --video clip.mp4 -o ./out/preview.mp4
 ```
 
 Verify installation (`anneal` is the primary CLI; legacy alias `ego-anno` invokes the same entrypoint):

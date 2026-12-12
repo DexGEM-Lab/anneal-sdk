@@ -216,6 +216,13 @@ def test_every_cli_example_in_readme_parses_cleanly(monkeypatch):
         inst.results.return_value = {"files": [], "next": ""}
         inst.upload_status.return_value = {"status": "succeeded"}
         inst.finalize_upload.return_value = {"annotation_job_id": env_subs["$JOB_ID"]}
+        inst.v2.submit.return_value = {"job_id": env_subs["$JOB_ID"], "status": "succeeded"}
+        inst.v2.get_job.return_value = {"job_id": env_subs["$JOB_ID"], "status": "succeeded"}
+        inst.v2.wait_job.return_value = {"job_id": env_subs["$JOB_ID"], "status": "succeeded"}
+        inst.v2.cancel_job.return_value = {"job_id": env_subs["$JOB_ID"], "status": "canceled"}
+        inst.v2.download_motion.return_value = {"schema": "anneal.motion.v2"}
+        inst.v2.download_semantics.return_value = {"schema": "anneal.semantics.v2"}
+        inst.v2.download_receipt.return_value = {"schema": "anneal.receipt.v2"}
         for tokens in commands:
             argv = [env_subs.get(tok, tok) for tok in tokens[1:]]
             if argv in (["--help"], ["--version"], ["-V"]):
@@ -230,8 +237,8 @@ def test_every_cli_example_in_readme_parses_cleanly(monkeypatch):
 
 def test_readme_documents_v093_contract_uncalibrated_mono_head_pose_and_ar_stitching():
     readme = (Path(__file__).resolve().parents[1] / "README.md").read_text(encoding="utf-8")
-    assert "Anneal client 0.9.3" in readme
-    assert "ego_anno_client-0.9.3-py3-none-any.whl" in readme
+    assert "Anneal client 1.0.0" in readme
+    assert "anneal-1.0.0-py3-none-any.whl" in readme
     assert "omits `head_pose`" in readme
     assert "integrate_camera9(action[:, :9])" in readme
     assert "stitch_chunk_ar_wgo" in readme

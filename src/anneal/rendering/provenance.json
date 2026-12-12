@@ -1,0 +1,33 @@
+{
+  "schema": "ego-anno-renderer-provenance/v1",
+  "source_repository": "DexGEM-Lab/ego-compute",
+  "source_commit": "2ba840be88c383a0c2b69903853f6b990dc51785",
+  "snapshot_policy": "The overlay and Cosmos converter derive from source snapshots; local changes add cosmos-e2e-result/v2 dispatch, cosmos-handhead-window/v1 native decoding (decode156.py), three-pane layout and AR labels (ego-anno-ar-labels/v1 sidecar and raw ar-wgo.json arrays). body_pane.py originates in this client. Version 0.6.2 removed anthropometric body inference; the static pane draws only supplied camera/hand geometry and an explicit body-unavailable notice. Version 0.6.3 batches mesh shading, avoids unused opaque canvas copies, reuses the static follow background and draws calibration notices after cropping. Version 0.7.0 adds pure-NumPy decode156.py (SVD wrists + Gram-Schmidt camera9 SE(3) chaining), CosmosHandHeadWindowDocument auto-intrinsics extraction, and raw ar-wgo.json label rendering. Version 0.8.0 adds timestamp-aligned arbitrary-FPS local rendering (--video) onto 15Hz Cosmos results while keeping strict 1:1 15fps validation for saved --inputs bundles. Version 0.9.0 adds pure-stdlib head IMU validation and upload (wsyz-imu-npz/v1 primary and anneal-imu/v1), client-side metadata preflight warnings/strict mode (--strict-meta), /capabilities discovery, and automatic >16s (>241-frame) multi-window chunking (--auto-chunk, --chunk-overlap-frames 1..31) with trajectory stitching. Version 0.9.1 updates the default long-video chunk overlap from 1 to 31 frames (matching /capabilities default_overlap_frames=31 while preserving the 1..31 configurable range). Version 0.9.2 aligns the offline three-pane renderer with the website Gallery visual style (MANO surface + 21-joint skeleton overlay, unified Z-depth 3D trajectory and upper-body pane, 3-track segmented Activity/Left/Right timeline with L/R carry-over resolution, and optional ar-activities.json support) and right-aligns IMU-attached long-video tail chunks to >= 61 frames (>= 4.0 s at 15 fps). Version 0.9.3 aligns client long-video stitching with backend seam rules (discarding incoming[:15] warm-up frames and anchoring at cut = start + max(15, overlap // 2)), adds cross-window AR ar-wgo.json stitching with '=' carry-over expansion (stitch_chunk_ar_wgo), relaxes media duration preflight epsilon to 2 ms for Matroska 1 ms timebases with exact frame-count fallback, routes >64 MiB 15 fps CFR fast-path inputs through CRF 18 re-encoding, and documents the uncalibrated mono head_pose omission and integrate_camera9(action[:, :9]) fallback. labels.py originates in this client and defines the sidecar contract and render identity, including recipe version 3 for the unclipped-notice pixel recipe. Published 0.6.2/recipe-2 artifacts remain immutable. The serving worker imports this SDK; offline surface parity requires the same licensed external asset bytes and rendering inputs/dependencies. No runtime checkout, weights, fonts, videos or other model assets are included or required for skeleton rendering. Version 1.0.0 renames the canonical distribution and package to anneal, adds pure-stdlib API v2 client and CLI commands (anneal v2 submit/status/wait/cancel/download), and adds native offline rendering support for anneal.motion.v2 and anneal.semantics.v2 documents.",
+  "files": [
+    {
+      "source_path": "clusters/py312/render/src/render_pack/render_ego_json_overlay.py",
+      "vendored_path": "render_ego_json_overlay.py",
+      "sha256": "20cc767e2804c6ed06e9d3a7541b7229fe2f06ca5e0d6e149510f089037d4666"
+    },
+    {
+      "source_path": "clusters/py312/render/src/render_pack/cosmos_e2e.py",
+      "vendored_path": "cosmos_e2e.py",
+      "sha256": "ca7df3599803cbc56bafc34e4d8fcbfad7ae4077675ae5e853d511c20cdde5e7"
+    },
+    {
+      "source_path": "originates in this client (Gallery-aligned 3D upper-body and hand inspection pane)",
+      "vendored_path": "body_pane.py",
+      "sha256": "31f18f6426a7d09e248e83cc724321bfd22dc94e1a13ceecdf8196d0f3ee6f47"
+    },
+    {
+      "source_path": "originates in this client (AR label contract module)",
+      "vendored_path": "labels.py",
+      "sha256": "57ff1805ed8ba408256b916b1a2985e1ff3346f541bea4f63dd29a945c140564"
+    },
+    {
+      "source_path": "originates in this client (pure-NumPy handhead156 decoder)",
+      "vendored_path": "decode156.py",
+      "sha256": "83f96bb4c596f3595d8c45700c8a06d4291c82b36c6f6b7af4b4affaa4b71324"
+    }
+  ]
+}

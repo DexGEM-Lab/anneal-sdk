@@ -88,7 +88,7 @@ def test_cli_version_flags(capsys):
             cli.main([flag])
         assert exc.value.code == 0
         out = capsys.readouterr().out.strip()
-        assert out == f"anneal {ego_anno.__version__}" == "anneal 0.9.3"
+        assert out == f"anneal {ego_anno.__version__}" == "anneal 1.0.0"
 
 
 def test_cli_normalize_flags_and_mutual_exclusion(monkeypatch):

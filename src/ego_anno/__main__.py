@@ -1,8 +1,13 @@
-"""Run the ego-anno command-line interface with python -m ego_anno."""
-import sys
+"""Backward-compatibility CLI entry point delegating to ``anneal``."""
 
-from .cli import main
+from __future__ import annotations
 
+import importlib
+
+from ._compat import ensure_anneal_package
+
+ensure_anneal_package()
+main = importlib.import_module("anneal.cli").main
 
 if __name__ == "__main__":
-    sys.exit(main())
+    raise SystemExit(main())

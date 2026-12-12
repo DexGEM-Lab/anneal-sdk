@@ -3,8 +3,8 @@ requires = ["hatchling>=1.27"]
 build-backend = "hatchling.build"
 
 [project]
-name = "ego-anno-client"
-version = "0.9.3"
+name = "anneal"
+version = "1.0.0"
 description = "Python client and CLI for Anneal annotation and optional offline visualization"
 readme = "README.md"
 requires-python = ">=3.8"
@@ -26,15 +26,15 @@ dependencies = []
 render = ["numpy>=1.24,<3", "opencv-python-headless==4.11.0.86"]
 
 [project.scripts]
-ego-anno = "ego_anno.cli:main"
-anneal = "ego_anno.cli:main"
+anneal = "anneal.cli:main"
+ego-anno = "anneal.cli:main"
 
 [project.urls]
 Homepage = "https://anneal.dex-gem.com"
 Documentation = "https://anneal.dex-gem.com/api/v1/skill.md"
 
 [tool.hatch.build.targets.wheel]
-packages = ["src/ego_anno"]
+packages = ["src/anneal", "src/ego_anno"]
 
 [tool.hatch.build.targets.sdist]
 exclude = ["/.github", "/issue_templates"]

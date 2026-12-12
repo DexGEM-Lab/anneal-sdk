@@ -9,7 +9,7 @@ Direct pull requests or manual edits to this mirror are overwritten on the next 
 ## Install from GitHub Releases
 
 ```bash
-python3 -m pip install "https://github.com/DexGEM-Lab/anneal-sdk/releases/download/v0.9.3/ego_anno_client-0.9.3-py3-none-any.whl"
+python3 -m pip install "https://github.com/DexGEM-Lab/anneal-sdk/releases/download/v1.0.0/anneal-1.0.0-py3-none-any.whl"
 ```
 
 ## Install from Git

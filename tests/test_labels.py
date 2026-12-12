@@ -29,7 +29,7 @@ def sidecar(**overrides):
 class MinimalDocumentTests(unittest.TestCase):
     def test_submission_release_keeps_renderer_recipe_frozen(self):
         from ego_anno import __version__
-        self.assertEqual(__version__, "0.9.3")
+        self.assertEqual(__version__, "1.0.0")
         self.assertEqual(labels.RENDERER_VERSION, "0.6.3")
         self.assertEqual(labels.RENDER_RECIPE_VERSION, 3)
 
