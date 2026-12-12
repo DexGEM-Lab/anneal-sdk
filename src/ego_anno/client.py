@@ -209,12 +209,21 @@ class EgoAnnoClient:
         params_json = load_params(params, input_mode)
         with contextlib.ExitStack() as stack:
             if normalize_fps:
+                extra_payload_bytes = len(params_json)
+                if validated_imu is not None:
+                    extra_payload_bytes += int(validated_imu.size_bytes)
+                if input_mode == "stereo" and calibration is not None:
+                    try:
+                        extra_payload_bytes += os.path.getsize(calibration)
+                    except OSError:
+                        pass
                 normalized = stack.enter_context(
                     normalize_for_submit(
                         left,
                         right if input_mode == "stereo" else None,
                         input_mode=input_mode,
                         save_dir=save_normalized_dir,
+                        extra_payload_bytes=extra_payload_bytes,
                     )
                 )
                 left_upload = normalized.left

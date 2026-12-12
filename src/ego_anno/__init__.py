@@ -5,8 +5,10 @@ from .chunking import (
     ChunkResult,
     ChunkWindow,
     ChunkingError,
+    expand_wgo_carry_over,
     plan_video_chunks,
     slice_imu_npz_window,
+    stitch_chunk_ar_wgo,
     stitch_chunk_frame_series,
 )
 from .client import EgoAnnoClient
@@ -25,7 +27,7 @@ from .meta_validation import (
 )
 from .transport import ClientError, PinError, RetryableError
 
-__version__ = "0.9.2"
+__version__ = "0.9.3"
 
 __all__ = [
     "ChunkResult",
@@ -42,9 +44,11 @@ __all__ = [
     "PinError",
     "RetryableError",
     "ValidatedImuFile",
+    "expand_wgo_carry_over",
     "load_and_validate_imu",
     "plan_video_chunks",
     "slice_imu_npz_window",
+    "stitch_chunk_ar_wgo",
     "stitch_chunk_frame_series",
     "validate_imu_bytes",
     "validate_imu_npz",

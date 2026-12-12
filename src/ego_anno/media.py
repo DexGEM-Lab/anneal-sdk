@@ -28,7 +28,7 @@ import threading
 import time
 from typing import Any, Callable, Optional, TextIO
 
-from .transport import ClientError
+from .transport import MAX_OBJECT_BYTES, ClientError
 
 TARGET_FPS = 15
 MIN_FRAMES = 31
@@ -38,14 +38,17 @@ MAX_SOURCE_FPS = 120.0
 FAST_PATH_FPS_TOL = 1e-3
 FAST_PATH_CANDIDATE_FPS_TOL = 0.5
 FAST_PATH_MAX_DURATION_SEC = 16.5
+FAST_PATH_MULTIPART_HEADROOM_BYTES = 64 * 1024
+FAST_PATH_MAX_UPLOAD_BYTES = MAX_OBJECT_BYTES - FAST_PATH_MULTIPART_HEADROOM_BYTES
 STEREO_DURATION_TOL_SEC = 0.05
 STEREO_START_TIME_TOL = Fraction(5, 1000)
 STEREO_START_TIME_TOL_SEC = float(STEREO_START_TIME_TOL)
-# 31 frames at 15 fps is 2.0667s; 241 frames is 16.0667s. Use tight upfront
-# bounds directly around [31/15, 241/15] (+/- 1e-4s float epsilon) so exact
-# 31f/241f/16.0s clips pass while out-of-range clips (e.g. 2.03s / 16.10s) fail
-# fast without wasting a transcode, then strictly verify output is within [31, 241].
-DURATION_BOUND_EPSILON_SEC = 1e-4
+# 31 frames at 15 fps is 2.0667s; 241 frames is 16.0667s. Use a 2 ms epsilon
+# (>= Matroska/WebM 1 ms container timebase rounding, where 241 frames @ 15 fps
+# reports 16.067000s) so valid 31f/241f clips pass upfront while out-of-range
+# clips (e.g. 2.03s / 16.10s) still fail fast before transcoding; post-transcode
+# verification always enforces exact decoded frame count within [31, 241].
+DURATION_BOUND_EPSILON_SEC = 2e-3
 MIN_SOURCE_DURATION_SEC = MIN_FRAMES / TARGET_FPS - DURATION_BOUND_EPSILON_SEC
 MAX_SOURCE_DURATION_SEC = MAX_FRAMES / TARGET_FPS + DURATION_BOUND_EPSILON_SEC
 PRE_TRANSCODE_MIN_DURATION_SEC = MIN_SOURCE_DURATION_SEC
@@ -583,19 +586,29 @@ def _probe_first_frame_start_time(path: Path, ffprobe: str) -> Optional[Fraction
     return _parse_signed_fraction(frame0.get("best_effort_timestamp_time"))
 
 
-def _looks_15fps_fast_candidate(info: StreamInfo) -> bool:
-    """Return True whenever a clip could satisfy server media_preflight at 15 fps CFR.
-
-    Matches cosmos-dgl ``media_preflight.py``: do not reject candidates because
-    ``r_frame_rate`` or container ``nb_frames`` header tags differ from 15/1;
-    let the bounded decoded-frame probe decide authoritatively.
-    """
+def _looks_15fps_media_candidate(info: StreamInfo) -> bool:
+    """Return True whenever a clip's FPS and duration match a 15 fps fast-path candidate."""
     candidate_fps = info.avg_fps if info.avg_fps is not None else info.effective_fps
     if candidate_fps is None:
         return False
     return (
         abs(candidate_fps - TARGET_FPS) <= FAST_PATH_CANDIDATE_FPS_TOL
         and (info.duration_sec is None or info.duration_sec <= FAST_PATH_MAX_DURATION_SEC)
+    )
+
+
+def _looks_15fps_fast_candidate(info: StreamInfo) -> bool:
+    """Return True whenever a clip could satisfy server media_preflight at 15 fps CFR
+    without exceeding the single-PUT 64 MiB upload limit.
+
+    Matches cosmos-dgl ``media_preflight.py``: do not reject candidates because
+    ``r_frame_rate`` or container ``nb_frames`` header tags differ from 15/1;
+    let the bounded decoded-frame probe decide authoritatively, while routing
+    oversized (> 64 MiB) 15 fps inputs through CRF 18 re-encoding.
+    """
+    return (
+        _looks_15fps_media_candidate(info)
+        and info.size_bytes <= FAST_PATH_MAX_UPLOAD_BYTES
     )
 
 
@@ -867,6 +880,8 @@ def _format_bytes(size: int) -> str:
 def _validate_view_for_transcode(
     info: StreamInfo,
     err: TextIO,
+    *,
+    ffprobe: Optional[str] = None,
 ) -> None:
     if info.width % 2 != 0 or info.height % 2 != 0:
         raise MediaNormalizationError(
@@ -888,13 +903,30 @@ def _validate_view_for_transcode(
             code="video_normalization_failed",
         )
     if not (MIN_SOURCE_DURATION_SEC <= info.duration_sec <= MAX_SOURCE_DURATION_SEC):
-        est = int(round(info.duration_sec * TARGET_FPS))
-        raise MediaNormalizationError(
-            f"unsupported_video_frame_count: {info.path.name} duration ({info.duration_sec:.2f}s) "
-            f"would yield ~{est} frames at 15 fps, outside the supported {MIN_FRAMES}–{MAX_FRAMES} "
-            "frame range (~2.07–16.07s). Trim or re-record within range (Anneal never silently truncates).",
-            code="unsupported_video_frame_count",
-        )
+        # For near-boundary ~15 fps containers whose coarse timebase/muxer duration
+        # slightly overshoots the nominal bound (e.g. Matroska/WebM), verify exact
+        # decoded frame count via ffprobe before rejecting.
+        exact_frames_ok = False
+        near_margin = 1.0 / TARGET_FPS
+        if (
+            ffprobe is not None
+            and info.effective_fps is not None
+            and abs(info.effective_fps - TARGET_FPS) <= FAST_PATH_CANDIDATE_FPS_TOL
+            and (MIN_FRAMES / TARGET_FPS - near_margin)
+            <= info.duration_sec
+            <= (MAX_FRAMES / TARGET_FPS + near_margin)
+        ):
+            counted = count_video_frames(info.path, ffprobe)
+            if counted is not None and MIN_FRAMES <= counted <= MAX_FRAMES:
+                exact_frames_ok = True
+        if not exact_frames_ok:
+            est = int(round(info.duration_sec * TARGET_FPS))
+            raise MediaNormalizationError(
+                f"unsupported_video_frame_count: {info.path.name} duration ({info.duration_sec:.2f}s) "
+                f"would yield ~{est} frames at 15 fps, outside the supported {MIN_FRAMES}–{MAX_FRAMES} "
+                "frame range (~2.07–16.07s). Trim or re-record within range (Anneal never silently truncates).",
+                code="unsupported_video_frame_count",
+            )
     if info.effective_fps is None:
         raise MediaNormalizationError(
             f"video_normalization_failed: could not determine frame rate for {info.path.name}.",
@@ -1014,18 +1046,20 @@ def normalize_for_submit(
     input_mode: str = "stereo",
     save_dir: Optional[str | os.PathLike[str]] = None,
     stderr: Optional[TextIO] = None,
+    extra_payload_bytes: int = 0,
 ) -> NormalizationResult:
     """Validate and normalize input video(s) to 15 fps CFR before upload.
 
     - Fast path: already-valid 15 fps CFR inputs (31..241 frames on the exact
-      container grid, matching left/right for stereo) return untouched with
+      container grid, matching left/right for stereo, and total upload bytes
+      fitting within the 64 MiB single-PUT limit) return untouched with
       ``reencoded=False`` and zero transcoding.
-    - Auto-normalize path: 5..120 fps CFR/VFR inputs within duration bounds are
-      transcoded in a private per-call temporary directory to 15 fps CFR H.264
-      MP4 (stereo left/right in parallel) and verified on the strict 15 fps CFR
-      grid. When ``save_dir`` is set, verified outputs are published atomically
-      without overwriting any existing or source file (failing closed on
-      collision).
+    - Auto-normalize path: 5..120 fps CFR/VFR inputs within duration bounds (or
+      oversized > 64 MiB 15 fps CFR inputs) are transcoded in a private
+      per-call temporary directory to 15 fps CFR H.264 MP4 (CRF 18, stereo
+      left/right in parallel) and verified on the strict 15 fps CFR grid. When
+      ``save_dir`` is set, verified outputs are published atomically without
+      overwriting any existing or source file (failing closed on collision).
     - Graceful fallback: if ``ffmpeg`` or ``ffprobe`` is not on PATH, emits a
       one-line stderr notice and returns the original path(s) unchanged.
     """
@@ -1068,81 +1102,102 @@ def normalize_for_submit(
                 code="stereo_media_mismatch",
             )
 
-    # Zero-reencode fast path (preserves byte-identical 15 fps CFR inputs).
+    # Zero-reencode fast path (preserves byte-identical 15 fps CFR inputs within 64 MiB).
+    extra_bytes = max(0, int(extra_payload_bytes))
+    fast_path_budget = MAX_OBJECT_BYTES - FAST_PATH_MULTIPART_HEADROOM_BYTES - extra_bytes
+    total_fast_bytes = left_info.size_bytes + (right_info.size_bytes if right_info is not None else 0)
+    fast_path_size_ok = total_fast_bytes <= fast_path_budget
+
     left_strict: Optional[dict[str, Any]] = None
     right_strict: Optional[dict[str, Any]] = None
     if right_info is None:
-        if _looks_15fps_fast_candidate(left_info):
-            left_strict = _probe_strict_cfr_15(left_path, ffprobe)
-            if left_strict is not None and left_strict["valid_preflight"]:
-                return NormalizationResult(
-                    left=left_path,
-                    right=None,
-                    reencoded=False,
-                    temp_dir=None,
-                    views=[
-                        NormalizedView(
-                            role="left",
-                            source_path=left_path,
-                            output_path=left_path,
-                            reencoded=False,
-                            source_fps=left_strict["fps"],
-                            frame_count=left_strict["frame_count"],
-                            width=left_strict["width"],
-                            height=left_strict["height"],
-                            source_bytes=left_info.size_bytes,
-                            output_bytes=left_info.size_bytes,
-                        )
-                    ],
+        if _looks_15fps_media_candidate(left_info):
+            if not fast_path_size_ok:
+                print(
+                    f"notice: {left_path.name} ({_format_bytes(left_info.size_bytes)}) exceeds "
+                    f"the {_format_bytes(MAX_OBJECT_BYTES)} upload limit; re-encoding at CRF 18.",
+                    file=err,
+                    flush=True,
                 )
+            elif _looks_15fps_fast_candidate(left_info):
+                left_strict = _probe_strict_cfr_15(left_path, ffprobe)
+                if left_strict is not None and left_strict["valid_preflight"]:
+                    return NormalizationResult(
+                        left=left_path,
+                        right=None,
+                        reencoded=False,
+                        temp_dir=None,
+                        views=[
+                            NormalizedView(
+                                role="left",
+                                source_path=left_path,
+                                output_path=left_path,
+                                reencoded=False,
+                                source_fps=left_strict["fps"],
+                                frame_count=left_strict["frame_count"],
+                                width=left_strict["width"],
+                                height=left_strict["height"],
+                                source_bytes=left_info.size_bytes,
+                                output_bytes=left_info.size_bytes,
+                            )
+                        ],
+                    )
     else:
-        if _looks_15fps_fast_candidate(left_info) and _looks_15fps_fast_candidate(right_info):
-            left_strict = _probe_strict_cfr_15(left_path, ffprobe)
-            right_strict = _probe_strict_cfr_15(right_path, ffprobe)
-            if (
-                left_strict is not None
-                and right_strict is not None
-                and left_strict["valid_preflight"]
-                and right_strict["valid_preflight"]
-                and _stereo_strict_match(left_strict, right_strict)
-            ):
-                return NormalizationResult(
-                    left=left_path,
-                    right=right_path,
-                    reencoded=False,
-                    temp_dir=None,
-                    views=[
-                        NormalizedView(
-                            role="left",
-                            source_path=left_path,
-                            output_path=left_path,
-                            reencoded=False,
-                            source_fps=left_strict["fps"],
-                            frame_count=left_strict["frame_count"],
-                            width=left_strict["width"],
-                            height=left_strict["height"],
-                            source_bytes=left_info.size_bytes,
-                            output_bytes=left_info.size_bytes,
-                        ),
-                        NormalizedView(
-                            role="right",
-                            source_path=right_path,
-                            output_path=right_path,
-                            reencoded=False,
-                            source_fps=right_strict["fps"],
-                            frame_count=right_strict["frame_count"],
-                            width=right_strict["width"],
-                            height=right_strict["height"],
-                            source_bytes=right_info.size_bytes,
-                            output_bytes=right_info.size_bytes,
-                        ),
-                    ],
+        if _looks_15fps_media_candidate(left_info) and _looks_15fps_media_candidate(right_info):
+            if not fast_path_size_ok:
+                print(
+                    f"notice: stereo 15 fps CFR inputs ({_format_bytes(total_fast_bytes)} combined) "
+                    f"exceed the {_format_bytes(MAX_OBJECT_BYTES)} upload limit; re-encoding at CRF 18.",
+                    file=err,
+                    flush=True,
                 )
+            elif _looks_15fps_fast_candidate(left_info) and _looks_15fps_fast_candidate(right_info):
+                left_strict = _probe_strict_cfr_15(left_path, ffprobe)
+                right_strict = _probe_strict_cfr_15(right_path, ffprobe)
+                if (
+                    left_strict is not None
+                    and right_strict is not None
+                    and left_strict["valid_preflight"]
+                    and right_strict["valid_preflight"]
+                    and _stereo_strict_match(left_strict, right_strict)
+                ):
+                    return NormalizationResult(
+                        left=left_path,
+                        right=right_path,
+                        reencoded=False,
+                        temp_dir=None,
+                        views=[
+                            NormalizedView(
+                                role="left",
+                                source_path=left_path,
+                                output_path=left_path,
+                                reencoded=False,
+                                source_fps=left_strict["fps"],
+                                frame_count=left_strict["frame_count"],
+                                width=left_strict["width"],
+                                height=left_strict["height"],
+                                source_bytes=left_info.size_bytes,
+                                output_bytes=left_info.size_bytes,
+                            ),
+                            NormalizedView(
+                                role="right",
+                                source_path=right_path,
+                                output_path=right_path,
+                                reencoded=False,
+                                source_fps=right_strict["fps"],
+                                frame_count=right_strict["frame_count"],
+                                width=right_strict["width"],
+                                height=right_strict["height"],
+                                source_bytes=right_info.size_bytes,
+                                output_bytes=right_info.size_bytes,
+                            ),
+                        ],
+                    )
 
     # Upfront bounds validation before spawning ffmpeg.
-    _validate_view_for_transcode(left_info, err)
+    _validate_view_for_transcode(left_info, err, ffprobe=ffprobe)
     if right_info is not None and right_path is not None:
-        _validate_view_for_transcode(right_info, err)
+        _validate_view_for_transcode(right_info, err, ffprobe=ffprobe)
         # Never let independent setpts=PTS-STARTPTS mask a relative L/R start-time offset.
         left_start = (
             left_info.start_time_frac

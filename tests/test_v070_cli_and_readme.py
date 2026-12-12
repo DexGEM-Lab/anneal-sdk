@@ -225,3 +225,14 @@ def test_every_cli_example_in_readme_parses_cleanly(monkeypatch):
             else:
                 code = cli.main(argv)
                 assert code == 0, f"README command failed to parse/dispatch: {tokens}"
+
+
+
+def test_readme_documents_v093_contract_uncalibrated_mono_head_pose_and_ar_stitching():
+    readme = (Path(__file__).resolve().parents[1] / "README.md").read_text(encoding="utf-8")
+    assert "Anneal client 0.9.3" in readme
+    assert "ego_anno_client-0.9.3-py3-none-any.whl" in readme
+    assert "omits `head_pose`" in readme
+    assert "integrate_camera9(action[:, :9])" in readme
+    assert "stitch_chunk_ar_wgo" in readme
+    assert "CRF 18" in readme

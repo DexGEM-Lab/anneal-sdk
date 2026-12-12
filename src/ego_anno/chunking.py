@@ -10,9 +10,10 @@ from bisect import bisect_left, bisect_right
 from dataclasses import dataclass
 import math
 from pathlib import Path
+import re
 import statistics
 import subprocess
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 from .imu import build_imu_npz_bytes, parse_imu_npz
 from .transport import ClientError
@@ -22,11 +23,20 @@ DEFAULT_MAX_FRAMES = 241
 DEFAULT_OVERLAP_FRAMES = 31
 MIN_OVERLAP_FRAMES = 1
 MAX_OVERLAP_FRAMES = 31
+SEAM_WARMUP_DISCARD_FRAMES = 15
+DEFAULT_WGO_MIN_SEGMENT_SEC = 0.17
+DEFAULT_WGO_MAX_SEGMENTS = 4096
 IMU_MIN_CHUNK_SECONDS = 4.0
 IMU_MIN_CHUNK_FRAMES = 61  # >= 4.0s at 15 fps (60 intervals + 1 frame)
 DEFAULT_IMU_PAD_SECONDS = 0.150
 DEFAULT_FRAME_JITTER_TOL_SECONDS = 0.015
 _SLICE_EPS = 1e-9
+
+_WGO_LR_RE = re.compile(r"^L:\s*(.+?)(?:,\s*|\s+\|\s+|\s*;\s*)R:\s*(.+)$", re.IGNORECASE)
+_WGO_RL_RE = re.compile(r"^R:\s*(.+?)(?:,\s*|\s+\|\s+|\s*;\s*)L:\s*(.+)$", re.IGNORECASE)
+_WGO_L_ONLY_RE = re.compile(r"^L:\s*(.+)$", re.IGNORECASE)
+_WGO_R_ONLY_RE = re.compile(r"^R:\s*(.+)$", re.IGNORECASE)
+_WGO_B_ONLY_RE = re.compile(r"^B:\s*(.+)$", re.IGNORECASE)
 
 
 class ChunkingError(ClientError, ValueError):
@@ -518,14 +528,32 @@ def _detect_pose_key(sample_a: Any, sample_b: Any) -> Tuple[bool, Optional[str]]
     return False, None
 
 
+def _compute_seam_cut_offset(overlap_len: int) -> int:
+    """Return offset into the incoming chunk where seam anchoring/transition starts.
+
+    Aligns with ``backend/app/long_video/windows.py``: when ``overlap_len >= 16``
+    (including the default 31-frame overlap), skips at least the unstable first
+    15 warm-up frames of the incoming window (``max(15, overlap_len // 2)``) and
+    anchors/cuts at that offset. For smaller explicit overlaps (``1..15``), uses
+    ``overlap_len // 2``.
+    """
+    if overlap_len > SEAM_WARMUP_DISCARD_FRAMES:
+        return min(overlap_len - 1, max(SEAM_WARMUP_DISCARD_FRAMES, overlap_len // 2))
+    return overlap_len // 2
+
+
 def stitch_chunk_frame_series(chunks: Sequence[ChunkResult]) -> Dict[str, Any]:
     """Stitch per-frame predictions across overlapping chunks with zero duplicate frames.
 
-    When frame entries are 4x4 SE(3) pose matrices (or dicts containing ``c2w`` /
-    ``pose`` / ``head_pose``), computes the rigid SE(3) boundary anchor alignment
-    ``T_align = T_prev @ inv(T_curr)`` before blending across the overlap window
-    using SO(3) geodesic interpolation. Numeric vectors/scalars are crossfaded
-    smoothly across the overlap window.
+    Aligns with ``backend/app/long_video/windows.py`` seam rules: for overlaps
+    of 16+ frames (including the default 31-frame overlap), discards the
+    incoming window's unstable warm-up prefix ``incoming[:cut_offset]`` where
+    ``cut_offset = max(15, overlap_len // 2)``, computes the rigid SE(3) anchor
+    alignment ``T_align = T_prev[cut] @ inv(T_curr[cut_offset])`` at the seam
+    cut (never ``incoming[0]``), and transitions smoothly across
+    ``[cut, prev_end)`` using SO(3) geodesic interpolation. Numeric
+    vectors/scalars crossfade across ``[cut, prev_end)`` while keeping the
+    previous chunk intact on ``[start, cut)``.
     """
     if not chunks:
         raise ChunkingError("chunks must be non-empty")
@@ -545,6 +573,7 @@ def stitch_chunk_frame_series(chunks: Sequence[ChunkResult]) -> Dict[str, Any]:
 
     stitched: List[Any] = list(ordered[0].frames)
     overlaps: List[int] = []
+    seam_cuts: List[int] = []
 
     for chunk in ordered[1:]:
         prev_end = len(stitched)
@@ -560,20 +589,31 @@ def stitch_chunk_frame_series(chunks: Sequence[ChunkResult]) -> Dict[str, Any]:
             )
         overlaps.append(overlap_len)
 
+        cut_offset = _compute_seam_cut_offset(overlap_len)
+        cut_global = start + cut_offset
+        seam_cuts.append(cut_global)
+
         incoming = list(chunk.frames)
-        # Anchor-align incoming SE(3) poses at the first overlap frame when applicable.
-        has_se3, pose_key = _detect_pose_key(stitched[start], incoming[0])
+        # Anchor-align incoming SE(3) poses at the seam cut (skipping incoming[:15]
+        # warm-up frames whenever overlap >= 16) rather than at incoming[0].
+        has_se3, pose_key = _detect_pose_key(stitched[cut_global], incoming[cut_offset])
         if has_se3:
-            prev_anchor = stitched[start] if pose_key is None else stitched[start][pose_key]
-            curr_anchor = incoming[0] if pose_key is None else incoming[0][pose_key]
+            prev_anchor = (
+                stitched[cut_global] if pose_key is None else stitched[cut_global][pose_key]
+            )
+            curr_anchor = (
+                incoming[cut_offset] if pose_key is None else incoming[cut_offset][pose_key]
+            )
             prev_m = [[float(x) for x in row] for row in prev_anchor]
             curr_m = [[float(x) for x in row] for row in curr_anchor]
             align = _mat4_mul(prev_m, _se3_inv(curr_m))
             incoming = [_apply_se3_align_to_frame(item, align, pose_key) for item in incoming]
 
-        # Crossfade the overlap zone [start, prev_end) without duplicating frames.
-        for offset in range(overlap_len):
-            alpha = float(offset + 1) / float(overlap_len + 1)
+        # Keep stitched[start:cut_global] untouched (discard incoming[:cut_offset]),
+        # and crossfade only across the post-cut overlap tail [cut_global, prev_end).
+        blend_len = overlap_len - cut_offset
+        for step_idx, offset in enumerate(range(cut_offset, overlap_len)):
+            alpha = float(step_idx + 1) / float(blend_len + 1)
             global_idx = start + offset
             stitched[global_idx] = _blend_values(stitched[global_idx], incoming[offset], alpha)
 
@@ -590,8 +630,305 @@ def stitch_chunk_frame_series(chunks: Sequence[ChunkResult]) -> Dict[str, Any]:
         "total_frames": total_frames,
         "chunk_count": len(ordered),
         "overlaps": overlaps,
+        "cuts": seam_cuts,
         "frames": stitched,
     }
+
+
+def _clean_wgo_text(text: str) -> str:
+    return " ".join(text.replace("\x00", " ").strip().split())
+
+
+def _normalize_wgo_key(text: str) -> str:
+    return _clean_wgo_text(text).lower()
+
+
+def _parse_wgo_segment_list(
+    raw_segments: Sequence[Mapping[str, Any]],
+) -> List[Tuple[float, float, str]]:
+    parsed: List[Tuple[float, float, str]] = []
+    for item in raw_segments:
+        if not isinstance(item, Mapping):
+            continue
+        raw_s = item.get("start_sec")
+        raw_e = item.get("end_sec")
+        raw_t = item.get("subtask")
+        if (
+            not _is_finite_num(raw_s)
+            or not _is_finite_num(raw_e)
+            or not isinstance(raw_t, str)
+        ):
+            continue
+        s = float(raw_s)
+        e = float(raw_e)
+        text = _clean_wgo_text(raw_t)
+        if not text or e <= s:
+            continue
+        parsed.append((s, e, text))
+    parsed.sort(key=lambda seg: (seg[0], seg[1], seg[2]))
+    return parsed
+
+
+def _expand_wgo_triples(
+    segments: Sequence[Tuple[float, float, str]],
+) -> List[Tuple[float, float, str]]:
+    """Expand ``=`` carry-over shorthand across sorted ``(start, end, subtask)`` triples."""
+    expanded: List[Tuple[float, float, str]] = []
+    last_left: Optional[str] = None
+    last_right: Optional[str] = None
+    last_both: Optional[str] = None
+    last_any: Optional[str] = None
+
+    for start_sec, end_sec, raw_text in segments:
+        text = _clean_wgo_text(raw_text)
+        if not text:
+            continue
+
+        if text == "=":
+            resolved = last_any if last_any is not None else "="
+            if resolved != "=":
+                last_any = resolved
+            expanded.append((start_sec, end_sec, resolved))
+            continue
+
+        m_lr = _WGO_LR_RE.match(text)
+        m_rl = _WGO_RL_RE.match(text) if m_lr is None else None
+        if m_lr is not None or m_rl is not None:
+            if m_lr is not None:
+                left_raw = m_lr.group(1).strip()
+                right_raw = m_lr.group(2).strip()
+            else:
+                assert m_rl is not None
+                right_raw = m_rl.group(1).strip()
+                left_raw = m_rl.group(2).strip()
+
+            if left_raw == "=" and last_left is not None:
+                left_val = last_left
+            else:
+                left_val = left_raw
+                if left_raw != "=":
+                    last_left = left_raw
+
+            if right_raw == "=" and last_right is not None:
+                right_val = last_right
+            else:
+                right_val = right_raw
+                if right_raw != "=":
+                    last_right = right_raw
+
+            resolved = f"L: {left_val}, R: {right_val}"
+            if left_val != "=" and right_val != "=":
+                last_any = resolved
+            expanded.append((start_sec, end_sec, resolved))
+            continue
+
+        m_l = _WGO_L_ONLY_RE.match(text)
+        if m_l is not None:
+            left_raw = m_l.group(1).strip()
+            if left_raw == "=" and last_left is not None:
+                left_val = last_left
+            else:
+                left_val = left_raw
+                if left_raw != "=":
+                    last_left = left_raw
+            resolved = f"L: {left_val}"
+            if left_val != "=":
+                last_any = resolved
+            expanded.append((start_sec, end_sec, resolved))
+            continue
+
+        m_r = _WGO_R_ONLY_RE.match(text)
+        if m_r is not None:
+            right_raw = m_r.group(1).strip()
+            if right_raw == "=" and last_right is not None:
+                right_val = last_right
+            else:
+                right_val = right_raw
+                if right_raw != "=":
+                    last_right = right_raw
+            resolved = f"R: {right_val}"
+            if right_val != "=":
+                last_any = resolved
+            expanded.append((start_sec, end_sec, resolved))
+            continue
+
+        m_b = _WGO_B_ONLY_RE.match(text)
+        if m_b is not None:
+            both_raw = m_b.group(1).strip()
+            if both_raw == "=" and last_both is not None:
+                both_val = last_both
+            else:
+                both_val = both_raw
+                if both_raw != "=":
+                    last_both = both_raw
+            resolved = f"B: {both_val}"
+            if both_val != "=":
+                last_any = resolved
+            expanded.append((start_sec, end_sec, resolved))
+            continue
+
+        last_any = text
+        expanded.append((start_sec, end_sec, text))
+
+    return expanded
+
+
+def expand_wgo_carry_over(
+    segments: Sequence[Mapping[str, Any]],
+) -> List[Dict[str, Any]]:
+    """Expand ``=`` carry-over shorthand in an ``ar-wgo.json`` segment list.
+
+    Resolves ``L: =``, ``R: =``, ``B: =``, and bare ``=`` against the most
+    recent non-``=`` action on the corresponding track while leaving any
+    leading unresolved ``=`` intact.
+    """
+    parsed = _parse_wgo_segment_list(segments)
+    expanded = _expand_wgo_triples(parsed)
+    return [
+        {"start_sec": s, "end_sec": e, "subtask": text}
+        for s, e, text in expanded
+    ]
+
+
+def stitch_chunk_ar_wgo(
+    windows: Sequence[ChunkWindow],
+    per_window_wgo: Sequence[Sequence[Mapping[str, Any]]],
+    *,
+    fps: float = 15.0,
+    min_segment_duration: float = DEFAULT_WGO_MIN_SEGMENT_SEC,
+    max_segments: int = DEFAULT_WGO_MAX_SEGMENTS,
+) -> List[Dict[str, Any]]:
+    """Stitch per-chunk ``ar-wgo.json`` segment lists across overlapping windows.
+
+    1. Expands ``=`` carry-over shorthand **within each window first** so
+       discarding the overlap prefix never breaks ``=`` chains.
+    2. Offsets each window to the global timeline and clips at the overlap seam
+       midpoint ``cut = start + _compute_seam_cut_offset(overlap)`` (aligned
+       with :func:`stitch_chunk_frame_series`).
+    3. Runs a cross-seam ``=`` resolution pass for any window starting with a
+       dangling ``=``, then merges adjacent normalized-identical segments
+       across the seam and removes micro-slivers.
+    4. Emits strict monotonic non-overlapping ``{start_sec, end_sec, subtask}``
+       records compatible with ``ego_anno.rendering.labels.validate_raw_wgo``.
+    """
+    if not windows:
+        raise ChunkingError("windows must be non-empty")
+    if len(windows) != len(per_window_wgo):
+        raise ChunkingError(
+            f"per_window_wgo count ({len(per_window_wgo)}) != windows count ({len(windows)})"
+        )
+    if not _is_finite_num(fps) or float(fps) <= 0.0:
+        raise ChunkingError("fps must be a finite positive number")
+    if not _is_finite_num(min_segment_duration) or float(min_segment_duration) < 0.0:
+        raise ChunkingError("min_segment_duration must be a finite non-negative number")
+    if isinstance(max_segments, bool) or not isinstance(max_segments, int) or max_segments < 1:
+        raise ChunkingError("max_segments must be a positive integer")
+
+    fps_f = float(fps)
+    min_dur = float(min_segment_duration)
+
+    paired = sorted(
+        zip(windows, per_window_wgo),
+        key=lambda item: item[0].start_frame,
+    )
+    ordered_windows = [pair[0] for pair in paired]
+    ordered_raw = [pair[1] for pair in paired]
+
+    if ordered_windows[0].start_frame != 0:
+        raise ChunkingError(
+            f"first window must start at frame 0, got {ordered_windows[0].start_frame}"
+        )
+
+    total_frames = ordered_windows[-1].end_frame
+    max_end_sec = math.floor((total_frames / fps_f) * 1e6) / 1e6
+
+    # Validate overlaps and compute global seam cut timestamps.
+    cut_secs: List[float] = []
+    for k in range(len(ordered_windows) - 1):
+        w_prev = ordered_windows[k]
+        w_next = ordered_windows[k + 1]
+        if w_next.start_frame > w_prev.end_frame:
+            raise ChunkingError(
+                f"gap between windows: previous ended at {w_prev.end_frame}, "
+                f"next starts at {w_next.start_frame}"
+            )
+        overlap_len = w_prev.end_frame - w_next.start_frame
+        if overlap_len < 1:
+            raise ChunkingError(
+                f"consecutive windows must overlap by at least 1 frame (got {overlap_len})"
+            )
+        cut_frame = w_next.start_frame + _compute_seam_cut_offset(overlap_len)
+        cut_sec = max(0.0, min(max_end_sec, cut_frame / fps_f))
+        if cut_secs and cut_sec < cut_secs[-1]:
+            cut_sec = cut_secs[-1]
+        cut_secs.append(cut_sec)
+
+    # 1 & 2. Expand '=' within each window first, shift to global timeline, clip at seam cuts.
+    assembled: List[Tuple[float, float, str]] = []
+    for k, (win, raw_segs) in enumerate(zip(ordered_windows, ordered_raw)):
+        local_parsed = _parse_wgo_segment_list(raw_segs)
+        local_expanded = _expand_wgo_triples(local_parsed)
+
+        offset_sec = win.start_frame / fps_f
+        win_hi_sec = min(max_end_sec, win.end_frame / fps_f)
+        lo_sec = 0.0 if k == 0 else cut_secs[k - 1]
+        hi_sec = max_end_sec if k == len(ordered_windows) - 1 else cut_secs[k]
+
+        for s_loc, e_loc, text in local_expanded:
+            g_s = max(offset_sec, min(win_hi_sec, offset_sec + s_loc))
+            g_e = max(offset_sec, min(win_hi_sec, offset_sec + e_loc))
+            c_s = max(lo_sec, g_s)
+            c_e = min(hi_sec, g_e)
+            if c_e - c_s > 1e-6:
+                assembled.append((c_s, c_e, text))
+
+    # 3. Cross-seam '=' carry-over fallback for any window that opened with '='.
+    resolved = _expand_wgo_triples(assembled)
+
+    # 4. Merge adjacent normalized-identical segments (before sliver drop so straddling
+    #    segments keep their full span) while enforcing monotonic non-overlap.
+    merged: List[Tuple[float, float, str]] = []
+    for s_val, e_val, text in resolved:
+        s_clamped = max(0.0, min(max_end_sec, float(s_val)))
+        e_clamped = max(0.0, min(max_end_sec, float(e_val)))
+        if e_clamped <= s_clamped + 1e-6:
+            continue
+        if merged:
+            ps, pe, ptext = merged[-1]
+            if s_clamped < pe:
+                s_clamped = pe
+            if e_clamped <= s_clamped + 1e-6:
+                continue
+            if _normalize_wgo_key(ptext) == _normalize_wgo_key(text) and (s_clamped - pe) <= 0.25:
+                merged[-1] = (ps, max(pe, e_clamped), ptext)
+                continue
+        merged.append((s_clamped, e_clamped, text))
+
+    # 5. Drop remaining micro-slivers, apply max_segments cap, and floor-round to microseconds.
+    filtered: List[Tuple[float, float, str]] = [
+        (s, e, t)
+        for s, e, t in merged
+        if (e - s) >= min_dur - 1e-6
+    ]
+    if len(filtered) > max_segments:
+        filtered = filtered[:max_segments]
+
+    result: List[Dict[str, Any]] = []
+    prev_end = 0.0
+    for s, e, text in filtered:
+        s_out = max(prev_end, math.floor(s * 1e6) / 1e6)
+        e_out = min(max_end_sec, math.floor(e * 1e6) / 1e6)
+        if e_out <= s_out or (e_out - s_out) < min_dur - 1e-6:
+            continue
+        result.append(
+            {
+                "start_sec": s_out,
+                "end_sec": e_out,
+                "subtask": text,
+            }
+        )
+        prev_end = e_out
+    return result
 
 
 def slice_video_chunk_ffmpeg(

@@ -1,15 +1,15 @@
-# Anneal client 0.9.2
+# Anneal client 0.9.3
 
 > **Read-only release mirror**: This repository (`DexGEM-Lab/anneal-sdk`) is an automated read-only release mirror generated from Anneal's single-source SDK package.
 >
-> - Install wheel from GitHub Releases: `python3 -m pip install "https://github.com/DexGEM-Lab/anneal-sdk/releases/download/v0.9.2/ego_anno_client-0.9.2-py3-none-any.whl"`
+> - Install wheel from GitHub Releases: `python3 -m pip install "https://github.com/DexGEM-Lab/anneal-sdk/releases/download/v0.9.3/ego_anno_client-0.9.3-py3-none-any.whl"`
 > - Or clone and install: `git clone https://github.com/DexGEM-Lab/anneal-sdk.git && cd anneal-sdk && python3 -m pip install .`
 > - Feedback & support: [GitHub Issues](https://github.com/DexGEM-Lab/anneal-sdk/issues) on `DexGEM-Lab/anneal-sdk` is the official tracker for bugs, annotation/model quality feedback, and feature requests.
 > - See [`NOTICE.md`](./NOTICE.md) for mirror policy.
 
 Python 3.8+ SDK and CLI (`anneal`, with legacy alias `ego-anno`) for **Anneal's unified E2E AR+DM annotation service** and local offline visualization.
 
-Every active account and Web API key with annotation credits uses this same service. Submission, IMU/metadata preflight, long-video chunking, polling, and artifact downloads use only the Python standard library; no private repository, Kit directory, or model/GPU dependency is required to submit. When system `ffmpeg` and `ffprobe` are on `PATH`, `anneal submit` automatically normalizes 5–120 fps (or VFR) videos to 15 fps CFR while leaving already-valid 15 fps CFR clips byte-identical (zero re-encoding); if `ffmpeg`/`ffprobe` are absent, submission falls back gracefully to uploading original bytes.
+Every active account and Web API key with annotation credits uses this same service. Submission, IMU/metadata preflight, long-video chunking, polling, and artifact downloads use only the Python standard library; no private repository, Kit directory, or model/GPU dependency is required to submit. When system `ffmpeg` and `ffprobe` are on `PATH`, `anneal submit` automatically normalizes 5–120 fps (or VFR) videos to 15 fps CFR while leaving already-valid 15 fps CFR clips within the 64 MiB upload limit byte-identical (zero re-encoding); if `ffmpeg`/`ffprobe` are absent, submission falls back gracefully to uploading original bytes.
 
 ## Install and authenticate
 
@@ -19,23 +19,23 @@ Install the standalone Python package from the public GitHub repository (**https
 
 ```bash
 # Core client (stdlib only, no numerical dependencies):
-python3 -m pip install "git+https://github.com/DexGEM-Lab/anneal-sdk.git@v0.9.2"
+python3 -m pip install "git+https://github.com/DexGEM-Lab/anneal-sdk.git@v0.9.3"
 
 # With optional offline visualization ([render]: numpy + opencv-python-headless):
-python3 -m pip install "ego-anno-client[render] @ git+https://github.com/DexGEM-Lab/anneal-sdk.git@v0.9.2"
+python3 -m pip install "ego-anno-client[render] @ git+https://github.com/DexGEM-Lab/anneal-sdk.git@v0.9.3"
 ```
 
-### Direct wheel or source download (`https://anneal.dex-gem.com/client/v0.9.2/`)
+### Direct wheel or source download (`https://anneal.dex-gem.com/client/v0.9.3/`)
 
 ```bash
 # Core client (stdlib only, no numerical dependencies):
-python3 -m pip install "https://anneal.dex-gem.com/client/v0.9.2/ego_anno_client-0.9.2-py3-none-any.whl"
+python3 -m pip install "https://anneal.dex-gem.com/client/v0.9.3/ego_anno_client-0.9.3-py3-none-any.whl"
 
 # With optional offline visualization ([render]: numpy + opencv-python-headless):
-python3 -m pip install "ego-anno-client[render] @ https://anneal.dex-gem.com/client/v0.9.2/ego_anno_client-0.9.2-py3-none-any.whl"
+python3 -m pip install "ego-anno-client[render] @ https://anneal.dex-gem.com/client/v0.9.3/ego_anno_client-0.9.3-py3-none-any.whl"
 
 # Or install from the source tarball:
-python3 -m pip install "https://anneal.dex-gem.com/client/v0.9.2/ego_anno_client-0.9.2.tar.gz"
+python3 -m pip install "https://anneal.dex-gem.com/client/v0.9.3/ego_anno_client-0.9.3.tar.gz"
 ```
 
 Verify installation (`anneal` is the primary CLI; legacy alias `ego-anno` invokes the same entrypoint):
@@ -63,15 +63,15 @@ anneal --url https://your-test-service.example --ca ./test-ca.pem status "$JOB_I
 Submit **5–120 fps** (CFR or VFR) clips whose duration yields **31–241 frames at 15 fps** (~2.07–16.07 s, total multipart body **≤ 64 MiB**).
 
 - **Automatic 15 fps CFR normalization (default)**:
-  - Inputs already on the exact **15 fps CFR** grid take the zero-reencode fast path and upload byte-identically.
-  - Non-15 fps (e.g., 24/29.97/30/60/120 fps, or 5–14 fps with a frame-duplication warning) and VFR clips are automatically transcoded to 15 fps CFR H.264 MP4 before upload using local `ffmpeg`/`ffprobe` (stereo left/right in parallel). Videos outside the 31–241 frame (~2.07–16.07 s) or 5–120 fps bounds are rejected immediately — the SDK never silently truncates videos.
+  - Inputs already on the exact **15 fps CFR** grid take the zero-reencode fast path and upload byte-identically — provided the combined upload payload fits within the **64 MiB** single-PUT limit; oversized 15 fps CFR inputs (e.g., high-bitrate/lossless `> 64 MiB`) automatically fall back to **CRF 18** H.264 re-encoding so they fit cleanly.
+  - Non-15 fps (e.g., 24/29.97/30/60/120 fps, or 5–14 fps with a frame-duplication warning) and VFR clips are automatically transcoded to 15 fps CFR H.264 MP4 before upload using local `ffmpeg`/`ffprobe` (stereo left/right in parallel). Duration preflight uses a 2 ms tolerance (accommodating Matroska/WebM 1 ms timebases such as 241-frame `16.067 s` `.mkv` clips) with exact decoded-frame verification on near-boundary 15 fps clips; videos outside the 31–241 frame (~2.07–16.07 s) or 5–120 fps bounds are rejected immediately — the SDK never silently truncates videos.
   - Pass `--no-normalize-fps` to opt out and upload original bytes as-is, or `--save-normalized-dir ./norm_dir` to keep the normalized MP4s instead of cleaning up the temporary directory (transcodes in a private temporary folder first and publishes atomically without overwriting existing or source files; fails closed if a destination already exists).
   - If `ffmpeg`/`ffprobe` are not installed on `PATH`, the SDK emits a one-line stderr notice and uploads the original video bytes untouched.
 - **Stereo (default)**: synchronized left/right videos (matching resolution, display rotation, start time within 0.005 s, and source duration within 0.05 s — note that the 0.05 s source duration tolerance still requires identical final frame counts after 15 Hz rounding) plus real stereo calibration JSON.
-- **Mono**: single video in `--left`, optionally paired with `--intrinsics` (when omitted, the model uses a learned null camera token and produces 3D camera-frame hands and integrated head trajectory without 2D image-plane projection). Mono requires `DLC_MONO_ENABLED` on the target deployment (`422 input_mode_unavailable` if disabled).
+- **Mono**: single video in `--left`, optionally paired with `--intrinsics` (when omitted, the model uses a learned null camera token, omits `head_pose` in `dm-native-result.json`, and produces 3D camera-frame hands and integrated head trajectory via `integrate_camera9(action[:, :9])` without 2D image-plane projection). Mono requires `DLC_MONO_ENABLED` on the target deployment (`422 input_mode_unavailable` if disabled).
 - **Optional head IMU (`--imu`, v0.9.0)**: pass a `wsyz-imu-npz/v1` `.npz` (primary) or `anneal-imu/v1` `.json` file (`≤ 16 MiB` compressed / `≤ 32 MiB` uncompressed). The SDK runs pure-stdlib local safety, zip-bomb, schema, gravity-unit, and timestamp preflight (zero `numpy`/`pickle` dependency) before upload. Server-side live IMU ingestion is capability-gated — query `client.capabilities()` (`GET /api/v1/annotation-jobs/capabilities`); deployments with IMU uploads disabled return `422 imu_not_supported`.
 - **Metadata preflight (`--strict-meta` / `meta_warnings`, v0.9.0)**: `submit` validates calibration, intrinsics, IMU summary, and duration locally before leasing, printing non-blocking `meta_warnings` to stderr (also recorded on `client.last_meta_warnings`). Pass `--strict-meta` to enforce strict calibration validation and fail closed on any metadata warning.
-- **Long-video `>16s` (`>241`-frame) auto-chunking (`--auto-chunk`, v0.9.0+; default overlap `31` in v0.9.1+; IMU tail right-alignment in v0.9.2+)**: clips longer than 241 frames at 15 fps (~16.07 s) are rejected by default, or split automatically with `--auto-chunk` into overlapping `31..241`-frame 15 fps CFR windows (`--chunk-overlap-frames 1..31`, default `31`), slicing `wsyz-imu-npz/v1` IMU windows in lockstep and stitching per-chunk trajectories offline via `stitch_chunk_frame_series`. When `--imu` is attached, tail windows shorter than 61 frames (`< 4.0 s` at 15 fps) are automatically right-aligned to `[total_frames - 61, total_frames)` so every chunk satisfies IMU fusion calibration coverage (`has_imu=True` in `plan_video_chunks`). Recommended single-submission ceiling: **≤ 10 min / 600 s** (`9,001` frames at 15 fps, ~43 overlapping windows at the default 31-frame overlap; **~8 min / 500 s** when attaching 200 Hz IMU due to the 100,000-sample cap). Split longer recordings into ≤ 10-min batches; browser direct upload and `/try` remain single-window (`≤ 16.07 s` / `≤ 64 MiB`).
+- **Long-video `>16s` (`>241`-frame) auto-chunking (`--auto-chunk`, v0.9.0+; default overlap `31` in v0.9.1+; IMU tail right-alignment in v0.9.2+; seam-anchored stitching & AR WGO merging in v0.9.3+)**: clips longer than 241 frames at 15 fps (~16.07 s) are rejected by default, or split automatically with `--auto-chunk` into overlapping `31..241`-frame 15 fps CFR windows (`--chunk-overlap-frames 1..31`, default `31`), slicing `wsyz-imu-npz/v1` IMU windows in lockstep and stitching per-chunk trajectories offline via `stitch_chunk_frame_series` (discarding unstable `incoming[:15]` warm-up frames and anchoring/transitioning at `cut = start + max(15, overlap // 2)`) and per-chunk `ar-wgo.json` segments via `stitch_chunk_ar_wgo` (expanding `=` carry-over shorthand within each window before clipping at the overlap seam midpoint and deduplicating across seams). When `--imu` is attached, tail windows shorter than 61 frames (`< 4.0 s` at 15 fps) are automatically right-aligned to `[total_frames - 61, total_frames)` so every chunk satisfies IMU fusion calibration coverage (`has_imu=True` in `plan_video_chunks`). Recommended single-submission ceiling: **≤ 10 min / 600 s** (`9,001` frames at 15 fps, ~43 overlapping windows at the default 31-frame overlap; **~8 min / 500 s** when attaching 200 Hz IMU due to the 100,000-sample cap). Split longer recordings into ≤ 10-min batches; browser direct upload and `/try` remain single-window (`≤ 16.07 s` / `≤ 64 MiB`).
 - There are no legacy `--video`, `--prompt`, `--camera`, or DAG submission options.
 
 ```bash
@@ -166,6 +166,7 @@ from ego_anno import (
     ChunkResult,
     EgoAnnoClient,
     plan_video_chunks,
+    stitch_chunk_ar_wgo,
     stitch_chunk_frame_series,
 )
 
@@ -192,11 +193,12 @@ files = client.download_all(job_id, "./out_dir")
 # )
 # windows = plan_video_chunks(total_frames)  # overlap_frames defaults to 31
 # stitched = stitch_chunk_frame_series([ChunkResult(w, frames) for w, frames in ...])
+# stitched_wgo = stitch_chunk_ar_wgo(windows, per_window_wgo_lists)
 ```
 
 ## Local native rendering (`dm-native-result.json` + `ar-wgo.json` + optional `ar-activities.json`)
 
-With the `[render]` extra (`numpy`, `opencv-python-headless`) and system `ffmpeg` (`libx264`) on `PATH`, you can render downloaded `cosmos-handhead-window/v1` (`dm-native-result.json`), raw `ar-wgo.json`, and optional `ar-activities.json` artifacts directly offline using the **v0.9.2 Gallery-aligned three-pane renderer**:
+With the `[render]` extra (`numpy`, `opencv-python-headless`) and system `ffmpeg` (`libx264`) on `PATH`, you can render downloaded `cosmos-handhead-window/v1` (`dm-native-result.json`), raw `ar-wgo.json`, and optional `ar-activities.json` artifacts directly offline using the **v0.9.3 Gallery-aligned three-pane renderer**:
 
 ```bash
 # Render downloaded DM native result + AR WGO captions (auto-discovers sibling ar-activities.json):
@@ -223,7 +225,7 @@ anneal render \
   -o ./preview-2pane.mp4
 ```
 
-Key native rendering behaviors (v0.9.2):
+Key native rendering behaviors (v0.9.3):
 
 - **Gallery-aligned 3-pane layout (`1920×1080`, default)**: matches the Anneal website Gallery visual style — egocentric RGB overlay with MANO surface + 21-joint skeleton, unified Z-depth 3D camera trajectory & upper-body pane, and a 3-track segmented **Activity / Left / Right** timeline with L/R carry-over resolution.
 - **Original-FPS local rendering**: `--video` accepts either the 15 fps CFR clip (exact 1:1 frame mapping) or your original arbitrary-FPS video (e.g., 24/30/60 fps) with matching resolution and duration. For arbitrary-FPS videos, each decoded frame's timestamp maps to the nearest 15 Hz annotation frame while keeping `ar-wgo.json` captions synced in real seconds and writing the output MP4 at the source video's FPS.
@@ -239,6 +241,7 @@ Historical `cosmos-e2e-result/v1`, `cosmos-e2e-result/v2`, and `ego.annotation.p
 Each downloaded `dm-native-result.json` has `schema: "cosmos-handhead-window/v1"`, `fps: 15`, `num_frames: N` (`31..241`), `num_actions: N-1`, and `action: float[N-1][156]` in physical metres.
 
 - **Frame alignment**: Action row `k` (`0 <= k < N-1`) pairs RGB frame `k+1` (camera delta maps frame `k -> k+1`; frame `0` is the world origin identity pose and has no hand output). Always use top-level `num_frames` and `len(action)`, never `receipt.num_frames`.
+- **Optional `head_pose` vs. uncalibrated `mono` fallback**: When camera intrinsics are known (`receipt.camera.camera_known == true`, i.e., stereo or calibrated mono), `dm-native-result.json` includes bundle-adjusted `head_pose` (`head_pose.c2w`, shape `[N][4][4]`). **When submitting `mono` without camera intrinsics, `dm-native-result.json` omits `head_pose` entirely**; clients must fall back to integrating `action[:, :9]` via Gram-Schmidt (`integrate_camera9(action[:, :9])`, provided in `ego_anno.rendering.decode156.integrate_camera9`) to obtain the `[N][4][4]` camera-to-world trajectory `c2w`.
 - **Coordinate convention**: Right-Down-Forward (RDF) camera coordinates in metres (`+X` right, `+Y` down, `+Z` forward). World frame origin is camera frame `I0`. All `rot6d` channels store the first two **columns** of the 3×3 rotation matrix.
 
 | Channel slice | Dim | Meaning | Rotation decoder |

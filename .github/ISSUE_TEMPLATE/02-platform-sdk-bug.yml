@@ -22,7 +22,7 @@ body:
     id: sdk_version
     attributes:
       label: SDK Version or Browser / 版本信息
-      placeholder: "e.g. anneal v0.9.2 / Chrome 131"
+      placeholder: "e.g. anneal v0.9.3 / Chrome 131"
     validations:
       required: false
   - type: input

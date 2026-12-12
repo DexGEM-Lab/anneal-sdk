@@ -1208,3 +1208,151 @@ def test_auto_chunk_675f_imu_right_aligns_tail_and_preserves_4s_imu_coverage(tmp
         (630, 675, 45),
     ]
     assert spans_no_imu == []
+
+
+
+# ---------------------------------------------------------------------------
+# v0.9.3 regressions: seam-cut anchoring (discard incoming[:15]) & AR WGO merge
+# ---------------------------------------------------------------------------
+
+
+def test_stitch_chunk_frame_series_discards_incoming_15_and_anchors_at_seam_cut():
+    """v0.9.3 [P1]: anchor SE(3) at cut = start + max(15, overlap // 2), discarding incoming[:15]."""
+    wins = plan_video_chunks(400, overlap_frames=31)
+    assert [(w.start_frame, w.end_frame, w.overlap_with_prev) for w in wins] == [
+        (0, 241, 0),
+        (210, 400, 31),
+    ]
+    start = wins[1].start_frame
+    expected_cut = start + 15  # max(15, 31 // 2) == 15
+
+    # Ground-truth smooth trajectory across [0, 400).
+    gt = [_se3(0.01 * i, 0.05 * i, 0.01 * i, -0.02 * i) for i in range(400)]
+
+    # Chunk 0 matches ground truth.
+    c0_frames = [{"c2w": gt[i]} for i in range(wins[0].start_frame, wins[0].end_frame)]
+
+    # Chunk 1 lives in a shifted local frame AND has severe warm-up corruption on incoming[:15]!
+    local_shift_inv = chunking._se3_inv(_se3(0.42, 1.5, -0.8, 0.6))
+    c1_frames = []
+    for offset, g_idx in enumerate(range(wins[1].start_frame, wins[1].end_frame)):
+        if offset < 15:
+            # Corrupt warm-up frames incoming[0..14] by +0.5 m and +0.6 rad!
+            bad_pose = _se3(0.01 * g_idx + 0.6, 0.05 * g_idx + 0.5, -0.4, 0.3)
+            c1_frames.append({"c2w": bad_pose})
+        else:
+            c1_frames.append({"c2w": chunking._mat4_mul(local_shift_inv, gt[g_idx])})
+
+    stitched = stitch_chunk_frame_series(
+        [
+            ChunkResult(window=wins[0], frames=c0_frames),
+            ChunkResult(window=wins[1], frames=c1_frames),
+        ]
+    )
+    assert stitched["total_frames"] == 400
+    assert stitched["overlaps"] == [31]
+    assert stitched["cuts"] == [expected_cut]
+
+    # Pre-cut overlap [210, 225) must remain 100% untouched from chunk 0 (incoming[:15] discarded).
+    for g_idx in range(start, expected_cut):
+        got = stitched["frames"][g_idx]["c2w"]
+        for r in range(4):
+            for c in range(4):
+                assert got[r][c] == pytest.approx(gt[g_idx][r][c], abs=1e-9)
+
+    # Cut frame and entire post-cut tail [225, 400) must match ground truth exactly
+    # (proving anchor is at incoming[15], never corrupted incoming[0]).
+    for g_idx in (expected_cut, expected_cut + 5, wins[0].end_frame - 1, wins[0].end_frame, 399):
+        got = stitched["frames"][g_idx]["c2w"]
+        for r in range(4):
+            for c in range(4):
+                assert got[r][c] == pytest.approx(gt[g_idx][r][c], abs=1e-6)
+
+
+def test_stitch_chunk_frame_series_large_right_aligned_overlap_uses_midpoint_cut():
+    """For right-aligned IMU tail overlaps > 31 (e.g. 60 frames), cut = start + overlap // 2."""
+    w0 = ChunkWindow(index=0, start_frame=0, end_frame=241, overlap_with_prev=0)
+    w1 = ChunkWindow(index=1, start_frame=181, end_frame=242, overlap_with_prev=60)
+    c0 = [[float(i)] for i in range(0, 241)]
+    # Corrupt incoming[:30] with huge bogus value 999.0; post-midpoint matches ground truth.
+    c1 = [[999.0 if off < 30 else float(181 + off)] for off in range(61)]
+    stitched = stitch_chunk_frame_series(
+        [ChunkResult(window=w0, frames=c0), ChunkResult(window=w1, frames=c1)]
+    )
+    assert stitched["cuts"] == [181 + 30]
+    assert stitched["overlaps"] == [60]
+    # Pre-cut frames [181, 211) must stay unpolluted by incoming[:30].
+    for idx in range(181, 211):
+        assert stitched["frames"][idx][0] == pytest.approx(float(idx), abs=1e-9)
+    assert stitched["frames"][241][0] == pytest.approx(241.0, abs=1e-9)
+
+
+def test_expand_wgo_carry_over_and_stitch_chunk_ar_wgo_merges_and_validates():
+    """v0.9.3 [P1]: expand '=' within each window first, clip at seam midpoint, dedup across seams."""
+    from ego_anno import expand_wgo_carry_over, stitch_chunk_ar_wgo
+    from ego_anno.rendering import labels as render_labels
+
+    # 1. Standalone expand_wgo_carry_over covers L:/R: (comma/pipe/semicolon/reversed), B:, bare '='.
+    expanded = expand_wgo_carry_over(
+        [
+            {"start_sec": 0.0, "end_sec": 1.0, "subtask": "L: pick up mug, R: hold phone"},
+            {"start_sec": 1.0, "end_sec": 2.0, "subtask": "L: = | R: put down phone"},
+            {"start_sec": 2.0, "end_sec": 3.0, "subtask": "R: =; L: set down mug"},
+            {"start_sec": 3.0, "end_sec": 4.0, "subtask": "B: lift tray"},
+            {"start_sec": 4.0, "end_sec": 5.0, "subtask": "B: ="},
+            {"start_sec": 5.0, "end_sec": 6.0, "subtask": "="},
+        ]
+    )
+    assert [s["subtask"] for s in expanded] == [
+        "L: pick up mug, R: hold phone",
+        "L: pick up mug, R: put down phone",
+        "L: set down mug, R: put down phone",
+        "B: lift tray",
+        "B: lift tray",
+        "B: lift tray",
+    ]
+
+    # 2. Cross-window stitching with 31-frame overlap:
+    #    W0: [0, 241) -> [0.0, 16.066667) s
+    #    W1: [210, 451) -> [14.0, 30.066667) s
+    #    Seam cut: frame 210 + 15 = 225 -> 15.0 s (overlap midpoint).
+    wins = plan_video_chunks(451, overlap_frames=31)
+    assert [(w.start_frame, w.end_frame) for w in wins] == [(0, 241), (210, 451)]
+
+    w0_wgo = [
+        {"start_sec": 0.0, "end_sec": 8.0, "subtask": "L: hold bowl, R: pick up spoon"},
+        {"start_sec": 8.0, "end_sec": 16.0, "subtask": "L: =, R: stir soup"},
+    ]
+    # W1 defines L: hold bowl only in [0.0, 0.8) (BEFORE cut at local 1.0s!),
+    # then uses L: = after the cut. Expanding before clipping preserves "hold bowl"!
+    w1_wgo = [
+        {"start_sec": 0.0, "end_sec": 0.8, "subtask": "L: hold bowl, R: stir soup"},
+        {"start_sec": 0.8, "end_sec": 2.0, "subtask": "L: =, R: stir soup"},
+        {"start_sec": 2.0, "end_sec": 6.0, "subtask": "L: =, R: put down spoon"},
+    ]
+    stitched = stitch_chunk_ar_wgo(wins, [w0_wgo, w1_wgo], fps=15.0)
+
+    # Must pass official renderer validate_raw_wgo!
+    validated = render_labels.validate_raw_wgo(stitched)
+    assert len(validated["segments"]) == len(stitched)
+
+    # No literal '=' remains anywhere.
+    assert all("=" not in seg["subtask"] for seg in stitched)
+    # Straddling "L: hold bowl, R: stir soup" across 15.0s seam must merge into ONE [8.0, 16.0) segment!
+    assert stitched == [
+        {"start_sec": 0.0, "end_sec": 8.0, "subtask": "L: hold bowl, R: pick up spoon"},
+        {"start_sec": 8.0, "end_sec": 16.0, "subtask": "L: hold bowl, R: stir soup"},
+        {"start_sec": 16.0, "end_sec": 20.0, "subtask": "L: hold bowl, R: put down spoon"},
+    ]
+
+    # 3. Cross-seam dangling '=' fallback: W1 opens directly with 'L: =' (no intra-window antecedent).
+    w1_dangling = [
+        {"start_sec": 0.0, "end_sec": 4.0, "subtask": "L: =, R: rinse spoon"},
+    ]
+    stitched_dangling = stitch_chunk_ar_wgo(wins, [w0_wgo, w1_dangling], fps=15.0)
+    assert stitched_dangling[-1] == {
+        "start_sec": 15.0,
+        "end_sec": 18.0,
+        "subtask": "L: hold bowl, R: rinse spoon",
+    }
+    render_labels.validate_raw_wgo(stitched_dangling)

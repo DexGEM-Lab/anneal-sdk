@@ -88,7 +88,7 @@ def test_cli_version_flags(capsys):
             cli.main([flag])
         assert exc.value.code == 0
         out = capsys.readouterr().out.strip()
-        assert out == f"anneal {ego_anno.__version__}" == "anneal 0.9.2"
+        assert out == f"anneal {ego_anno.__version__}" == "anneal 0.9.3"
 
 
 def test_cli_normalize_flags_and_mutual_exclusion(monkeypatch):
@@ -1522,3 +1522,162 @@ def test_render_strict_video_fps_missing_timeline_fails_closed(tmp_path):
                 renderer._validate_source_video(doc, cap, strict_video_fps=True, video_path=clip)
     finally:
         cap.release()
+
+
+
+# ---------------------------------------------------------------------------
+# v0.9.3 regressions: Matroska 1ms timebase (16.067s) & 64 MiB fast-path fallback
+# ---------------------------------------------------------------------------
+
+
+@requires_ffmpeg
+def test_mkv_241_frame_15fps_16_067s_matroska_timebase_accepted(tmp_path):
+    """v0.9.3 [P2]: 241-frame 15fps .mkv reports 16.067000s (1ms Matroska timebase) and must pass."""
+    ffmpeg, ffprobe = media.find_ffmpeg_tools()
+    assert ffmpeg and ffprobe
+
+    mkv_path = tmp_path / "valid_241f_15fps.mkv"
+    cmd = [
+        ffmpeg,
+        "-v", "error", "-nostdin", "-y",
+        "-f", "lavfi", "-i", "testsrc=size=160x120:rate=15",
+        "-frames:v", "241",
+        "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
+        "-an", str(mkv_path),
+    ]
+    completed = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    assert completed.returncode == 0, completed.stderr
+
+    info = media.probe_stream(mkv_path, ffprobe)
+    assert info.duration_sec is not None
+    assert info.duration_sec >= 16.0665
+    assert media.DURATION_BOUND_EPSILON_SEC >= 2e-3
+    assert media.MIN_SOURCE_DURATION_SEC <= info.duration_sec <= media.MAX_SOURCE_DURATION_SEC
+
+    # Even when routed through the transcode path (e.g. non-fast-path container or oversized),
+    # _validate_view_for_transcode and full normalize_for_submit must produce exactly 241 frames.
+    err = io.StringIO()
+    with mock.patch.object(media, "_looks_15fps_fast_candidate", return_value=False):
+        with media.normalize_for_submit(mkv_path, input_mode="mono", stderr=err) as res:
+            assert res.reencoded is True
+            assert res.views[0].frame_count == 241
+
+    # Also test near-boundary exact nb_read_frames fallback when container duration slightly overshoots
+    # MAX_SOURCE_DURATION_SEC (e.g. 16.075s) while actual decoded frame count is 241.
+    slightly_over = media.StreamInfo(
+        path=mkv_path,
+        width=info.width,
+        height=info.height,
+        avg_fps=15.0,
+        r_fps=15.0,
+        effective_fps=15.0,
+        duration_sec=16.075,
+        nb_frames=None,
+        size_bytes=info.size_bytes,
+        start_time_sec=0.0,
+    )
+    media._validate_view_for_transcode(slightly_over, io.StringIO(), ffprobe=ffprobe)
+
+    # A true 242-frame clip (16.133s) must still fail closed with unsupported_video_frame_count.
+    too_long_mkv = tmp_path / "invalid_242f_15fps.mkv"
+    cmd_242 = [
+        ffmpeg,
+        "-v", "error", "-nostdin", "-y",
+        "-f", "lavfi", "-i", "testsrc=size=160x120:rate=15",
+        "-frames:v", "242",
+        "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
+        "-an", str(too_long_mkv),
+    ]
+    assert subprocess.run(cmd_242, stdout=subprocess.PIPE, stderr=subprocess.PIPE).returncode == 0
+    with pytest.raises(media.MediaNormalizationError) as exc:
+        media.normalize_for_submit(too_long_mkv, input_mode="mono", stderr=io.StringIO())
+    assert exc.value.code == "unsupported_video_frame_count"
+
+
+@requires_ffmpeg
+def test_15fps_cfr_fast_path_exceeding_64mib_falls_back_to_crf18_reencode(tmp_path):
+    """v0.9.3 [P2]: 15fps CFR inputs > 64 MiB (single, stereo combined, or +IMU) fall back to CRF 18."""
+    clip = _make_cfr_mp4(tmp_path / "big_15fps.mp4", fps="15", duration=3.0, size="160x120", timescale=15360)
+    clip_r = _make_cfr_mp4(tmp_path / "big_15fps_r.mp4", fps="15", duration=3.0, size="160x120", timescale=15360)
+    real_probe = media.probe_stream
+
+    # 1. Mono 67 MiB 15fps CFR: _looks_15fps_fast_candidate is False and normalize_for_submit re-encodes.
+    def fake_probe_67mib(path, ffprobe):
+        info = real_probe(path, ffprobe)
+        return media.StreamInfo(
+            path=info.path,
+            width=info.width,
+            height=info.height,
+            avg_fps=info.avg_fps,
+            r_fps=info.r_fps,
+            effective_fps=info.effective_fps,
+            duration_sec=info.duration_sec,
+            nb_frames=info.nb_frames,
+            size_bytes=67 * 1024 * 1024,
+            start_time_sec=info.start_time_sec,
+            rotation=info.rotation,
+            start_time_frac=info.start_time_frac,
+        )
+
+    big_info = fake_probe_67mib(clip, media.find_ffmpeg_tools()[1])
+    assert media._looks_15fps_media_candidate(big_info) is True
+    assert media._looks_15fps_fast_candidate(big_info) is False
+
+    err = io.StringIO()
+    with mock.patch.object(media, "probe_stream", side_effect=fake_probe_67mib):
+        with media.normalize_for_submit(clip, input_mode="mono", stderr=err) as res:
+            assert res.reencoded is True
+            assert res.left != clip
+            assert res.views[0].frame_count == 45
+            assert res.views[0].output_bytes < 1024 * 1024
+    assert "64.00 MiB" in err.getvalue() and "CRF 18" in err.getvalue()
+
+    # 2. Stereo 35 MiB + 35 MiB (= 70 MiB > 64 MiB combined) also falls back to CRF 18 for BOTH views.
+    def fake_probe_35mib(path, ffprobe):
+        info = real_probe(path, ffprobe)
+        return media.StreamInfo(
+            path=info.path,
+            width=info.width,
+            height=info.height,
+            avg_fps=info.avg_fps,
+            r_fps=info.r_fps,
+            effective_fps=info.effective_fps,
+            duration_sec=info.duration_sec,
+            nb_frames=info.nb_frames,
+            size_bytes=35 * 1024 * 1024,
+            start_time_sec=info.start_time_sec,
+            rotation=info.rotation,
+            start_time_frac=info.start_time_frac,
+        )
+
+    err_stereo = io.StringIO()
+    with mock.patch.object(media, "probe_stream", side_effect=fake_probe_35mib):
+        with media.normalize_for_submit(clip, clip_r, input_mode="stereo", stderr=err_stereo) as res:
+            assert res.reencoded is True
+            assert res.left != clip and res.right != clip_r
+            assert [v.frame_count for v in res.views] == [45, 45]
+    assert "CRF 18" in err_stereo.getvalue()
+
+    # 3. Mono 55 MiB + 12 MiB IMU extra_payload_bytes (= 67 MiB) also falls back to CRF 18.
+    def fake_probe_55mib(path, ffprobe):
+        info = real_probe(path, ffprobe)
+        return media.StreamInfo(
+            path=info.path,
+            width=info.width,
+            height=info.height,
+            avg_fps=info.avg_fps,
+            r_fps=info.r_fps,
+            effective_fps=info.effective_fps,
+            duration_sec=info.duration_sec,
+            nb_frames=info.nb_frames,
+            size_bytes=55 * 1024 * 1024,
+            start_time_sec=info.start_time_sec,
+            rotation=info.rotation,
+            start_time_frac=info.start_time_frac,
+        )
+
+    with mock.patch.object(media, "probe_stream", side_effect=fake_probe_55mib):
+        with media.normalize_for_submit(
+            clip, input_mode="mono", extra_payload_bytes=12 * 1024 * 1024, stderr=io.StringIO()
+        ) as res:
+            assert res.reencoded is True
