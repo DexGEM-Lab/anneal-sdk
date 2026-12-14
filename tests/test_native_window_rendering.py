@@ -192,3 +192,16 @@ def test_render_video_result_native_window_and_raw_wgo(tmp_path, camera_known):
         assert int(cap.get(cv2.CAP_PROP_FRAME_COUNT)) == num_frames
     finally:
         cap.release()
+
+
+def test_is_cosmos_and_output_fps_accept_anneal_motion_v2():
+    """anneal.motion.v2 must be recognized by _is_cosmos so --fps is read from metadata."""
+    from anneal.rendering import render_ego_json_overlay as overlay
+
+    doc = {"Metadata": {"source_schema": "anneal.motion.v2", "fps": 15.0}}
+    assert overlay._is_cosmos(doc) is True
+    assert overlay._output_fps(doc, requested=None) == 15.0
+    assert overlay._output_fps(doc, requested=15.0) == 15.0
+    with pytest.raises(SystemExit, match="must equal Cosmos metadata fps"):
+        overlay._output_fps(doc, requested=30.0)
+

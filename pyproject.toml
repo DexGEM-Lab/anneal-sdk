@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "anneal"
-version = "1.0.0"
+version = "1.1.0"
 description = "Python client and CLI for Anneal annotation and optional offline visualization"
 readme = "README.md"
 requires-python = ">=3.8"
@@ -31,7 +31,7 @@ ego-anno = "anneal.cli:main"
 
 [project.urls]
 Homepage = "https://anneal.dex-gem.com"
-Documentation = "https://anneal.dex-gem.com/api/v1/skill.md"
+Documentation = "https://anneal.dex-gem.com/api/v2/skill.md"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/anneal", "src/ego_anno"]

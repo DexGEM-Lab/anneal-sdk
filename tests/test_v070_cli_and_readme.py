@@ -235,11 +235,23 @@ def test_every_cli_example_in_readme_parses_cleanly(monkeypatch):
 
 
 
-def test_readme_documents_v093_contract_uncalibrated_mono_head_pose_and_ar_stitching():
+def test_readme_documents_pure_v2_v110_contract_without_legacy_terms():
     readme = (Path(__file__).resolve().parents[1] / "README.md").read_text(encoding="utf-8")
-    assert "Anneal client 1.0.0" in readme
-    assert "anneal-1.0.0-py3-none-any.whl" in readme
-    assert "omits `head_pose`" in readme
-    assert "integrate_camera9(action[:, :9])" in readme
-    assert "stitch_chunk_ar_wgo" in readme
-    assert "CRF 18" in readme
+    assert "Anneal client 1.1.0" in readme
+    assert "anneal-1.1.0-py3-none-any.whl" in readme
+    assert "/api/v2/skill.md" in readme
+    assert "/api/v2/openapi.json" in readme
+    assert "307 Temporary Redirect" in readme
+    for forbidden in (
+        "16s",
+        "16.067",
+        "240",
+        "241",
+        "--auto-chunk",
+        "ego-anno",
+        "cos-redirect-v1",
+        "/v1/openapi.json",
+        "/api/v1/annotation-jobs",
+    ):
+        assert forbidden not in readme, f"Forbidden legacy token in README.md: {forbidden!r}"
+    assert re.search(r"\b(?:ar|dm)\b", readme, re.IGNORECASE) is None

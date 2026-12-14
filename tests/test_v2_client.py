@@ -223,3 +223,132 @@ def test_v2_submit_normalizes_mono_source_k_and_rejects_bad_intrinsics(tmp_path)
     bad_calib.write_text(json.dumps({"fx": -5.0, "fy": 600.0, "cx": 320.0, "cy": 240.0, "image_size": [640, 480]}), encoding="utf-8")
     with pytest.raises(ClientError):
         client.submit(video, calibration_path=bad_calib)
+
+
+class _RecordingConnection:
+    def __init__(
+        self,
+        origin: str,
+        ca_file: str | None,
+        routes: dict[tuple[str, str, str], _FakeResponse],
+        recorded: list[dict[str, object]],
+    ) -> None:
+        self._origin = origin
+        self._ca_file = ca_file
+        self._routes = routes
+        self._recorded = recorded
+        self._method = ""
+        self._path = ""
+        self._headers: dict[str, str] = {}
+
+    def putrequest(self, method: str, path: str, **_kwargs: object) -> None:
+        self._method = method
+        self._path = path
+        self._headers = {}
+
+    def putheader(self, name: str, value: str) -> None:
+        self._headers[name.lower()] = value
+
+    def endheaders(self) -> None:
+        pass
+
+    def send(self, _data: bytes) -> None:
+        pass
+
+    def getresponse(self) -> _FakeResponse:
+        self._recorded.append(
+            {
+                "origin": self._origin,
+                "ca_file": self._ca_file,
+                "method": self._method,
+                "path": self._path,
+                "headers": dict(self._headers),
+            }
+        )
+        return self._routes[(self._origin, self._method, self._path)]
+
+    def close(self) -> None:
+        pass
+
+
+def test_v2_downloads_follow_307_redirects_without_forwarding_authorization() -> None:
+    import pytest
+    from anneal.transport import ClientError
+
+    api_origin = "https://anneal.dex-gem.com"
+    cos_origin = "https://anneal-bucket.cos.ap-beijing.myqcloud.com"
+    motion_doc = {"schema": "anneal.motion.v2", "num_frames": 2}
+    sem_doc = {"schema": "anneal.semantics.v2", "activities": [], "atomic_actions": []}
+    rcpt_doc = {"schema": "anneal.receipt.v2", "job_id": "job_307", "status": "succeeded"}
+    npz_bytes = b"PK\x03\x04MOTION_NPZ_PAYLOAD"
+
+    routes = {
+        (api_origin, "GET", "/api/v2/jobs/job_307/outputs/motion?format=json"): _FakeResponse(
+            307, b"", [("Location", f"{cos_origin}/api-v2/motion.json?sig=1")]
+        ),
+        (cos_origin, "GET", "/api-v2/motion.json?sig=1"): _FakeResponse(
+            200, json.dumps(motion_doc).encode()
+        ),
+        (api_origin, "GET", "/api/v2/jobs/job_307/outputs/motion?format=npz"): _FakeResponse(
+            307, b"", [("Location", f"{cos_origin}/api-v2/motion.npz?sig=2")]
+        ),
+        (cos_origin, "GET", "/api-v2/motion.npz?sig=2"): _FakeResponse(200, npz_bytes),
+        (api_origin, "GET", "/api/v2/jobs/job_307/outputs/semantics"): _FakeResponse(
+            307, b"", [("Location", f"{cos_origin}/api-v2/semantics.json?sig=3")]
+        ),
+        (cos_origin, "GET", "/api-v2/semantics.json?sig=3"): _FakeResponse(
+            200, json.dumps(sem_doc).encode()
+        ),
+        (api_origin, "GET", "/api/v2/jobs/job_307/outputs/receipt"): _FakeResponse(
+            307, b"", [("Location", f"{cos_origin}/api-v2/receipt.json?sig=4")]
+        ),
+        (cos_origin, "GET", "/api-v2/receipt.json?sig=4"): _FakeResponse(
+            200, json.dumps(rcpt_doc).encode()
+        ),
+        (api_origin, "GET", "/api/v2/jobs/job_http/outputs/semantics"): _FakeResponse(
+            307, b"", [("Location", "http://evil.example.com/payload.json")]
+        ),
+        (api_origin, "GET", "/api/v2/jobs/job_creds/outputs/semantics"): _FakeResponse(
+            307, b"", [("Location", "https://user:secret@cos.example.com/payload.json")]
+        ),
+        (api_origin, "GET", "/api/v2/jobs/job_loop/outputs/semantics"): _FakeResponse(
+            307, b"", [("Location", f"{cos_origin}/hop1")]
+        ),
+        (cos_origin, "GET", "/hop1"): _FakeResponse(
+            307, b"", [("Location", f"{cos_origin}/hop2")]
+        ),
+        (cos_origin, "GET", "/hop2"): _FakeResponse(
+            307, b"", [("Location", f"{cos_origin}/hop3")]
+        ),
+    }
+    recorded: list[dict[str, object]] = []
+
+    def _fake_connect(origin: str, ca_file: str | None = None) -> _RecordingConnection:
+        return _RecordingConnection(origin, ca_file, routes, recorded)
+
+    client = V2Client("secret-api-key", url=api_origin, ca="/tmp/custom-ca.pem")
+    with mock.patch("anneal.v2.connect", side_effect=_fake_connect):
+        assert client.download_motion("job_307", output_format="json") == motion_doc
+        assert client.download_motion("job_307", output_format="npz") == npz_bytes
+        assert client.download_semantics("job_307") == sem_doc
+        assert client.download_receipt("job_307") == rcpt_doc
+
+        # Verify Authorization and custom CA are sent ONLY to the API origin, NEVER to COS.
+        api_calls = [c for c in recorded if c["origin"] == api_origin]
+        cos_calls = [c for c in recorded if c["origin"] == cos_origin]
+        assert len(api_calls) == 4
+        assert len(cos_calls) == 4
+        for call in api_calls:
+            assert call["headers"]["authorization"] == "Bearer secret-api-key"  # type: ignore[index]
+            assert call["ca_file"] == "/tmp/custom-ca.pem"
+        for call in cos_calls:
+            assert "authorization" not in call["headers"]  # type: ignore[operator]
+            assert call["ca_file"] is None
+
+        # Insecure external HTTP redirect, credentialed URL, and >2 redirect hops must all fail closed.
+        with pytest.raises(ClientError, match="non-HTTPS"):
+            client.download_semantics("job_http")
+        with pytest.raises(ClientError, match="credentials"):
+            client.download_semantics("job_creds")
+        with pytest.raises(ClientError, match="maximum redirect"):
+            client.download_semantics("job_loop")

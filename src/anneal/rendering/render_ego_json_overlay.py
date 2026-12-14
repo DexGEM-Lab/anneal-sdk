@@ -2581,6 +2581,7 @@ def _is_cosmos(document: dict) -> bool:
         "cosmos-e2e-result/v1",
         "cosmos-e2e-result/v2",
         "cosmos-handhead-window/v1",
+        "anneal.motion.v2",
     )
 
 

@@ -682,7 +682,7 @@ def test_anneal_brand_cli_prog_and_env_key_precedence(monkeypatch, capsys):
     assert metadata["project"]["scripts"]["ego-anno"] == "anneal.cli:main"
     assert metadata["project"]["scripts"]["anneal"] == "anneal.cli:main"
     assert metadata["project"]["dependencies"] == []
-    assert metadata["project"]["version"] == ego_anno.__version__ == "1.0.0"
+    assert metadata["project"]["version"] == ego_anno.__version__ == "1.1.0"
 
 
 def test_cli_help_omits_retired_server_render_subcommands(capsys):

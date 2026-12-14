@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import http.client
 import json
 import mimetypes
 import time
@@ -20,6 +21,35 @@ from .transport import (
 )
 
 TERMINAL_V2_STATUSES = frozenset({"succeeded", "failed", "canceled"})
+_REDIRECT_STATUSES = frozenset({302, 303, 307, 308})
+_MAX_DOWNLOAD_REDIRECTS = 2
+_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost"})
+
+
+def _validate_redirect_url(location: str) -> urllib.parse.SplitResult:
+    """Validate a download redirect target: HTTPS (or loopback HTTP for tests), no credentials."""
+    if not isinstance(location, str) or not location or any(
+        ord(c) < 33 or ord(c) > 126 for c in location
+    ):
+        raise ClientError("Refusing invalid redirect Location while downloading output")
+    try:
+        parsed = urllib.parse.urlsplit(location)
+        port = parsed.port
+    except ValueError:
+        raise ClientError("Refusing invalid redirect Location while downloading output") from None
+    scheme = (parsed.scheme or "").lower()
+    host = (parsed.hostname or "").lower()
+    if parsed.username is not None or parsed.password is not None:
+        raise ClientError("Refusing redirect URL containing embedded credentials")
+    if not host or not parsed.path.startswith("/"):
+        raise ClientError("Refusing malformed redirect URL while downloading output")
+    if port is not None and port <= 0:
+        raise ClientError("Refusing malformed redirect URL port while downloading output")
+    if scheme == "https":
+        return parsed
+    if scheme == "http" and host in _LOOPBACK_HOSTS:
+        return parsed
+    raise ClientError("Refusing non-HTTPS redirect URL while downloading output")
 
 
 def _guess_content_type(path: Path, role: str) -> str:
@@ -54,6 +84,18 @@ class V2Client:
         self.ca = ca
         self.timeout = timeout
 
+    def _open_connection(self, origin: str, *, use_custom_ca: bool = True) -> http.client.HTTPConnection:
+        parsed = urllib.parse.urlsplit(origin)
+        if parsed.scheme.lower() == "http" and (parsed.hostname or "").lower() in _LOOPBACK_HOSTS:
+            conn = http.client.HTTPConnection(
+                parsed.hostname or "127.0.0.1",
+                parsed.port or 80,
+                timeout=self.timeout,
+            )
+            conn.connect()
+            return conn
+        return connect(origin, ca_file=self.ca if use_custom_ca else None)
+
     def _request_raw(
         self,
         method: str,
@@ -65,6 +107,7 @@ class V2Client:
         expected: tuple[int, ...] = (200,),
         authenticated: bool = True,
         target_url: str | None = None,
+        use_custom_ca: bool = True,
     ) -> tuple[int, bytes, dict[str, str]]:
         origin = self.url
         req_path = path
@@ -75,7 +118,7 @@ class V2Client:
                 req_path = parsed.path + (f"?{parsed.query}" if parsed.query else "")
             else:
                 req_path = target_url
-        conn = connect(origin, ca_file=self.ca)
+        conn = self._open_connection(origin, use_custom_ca=use_custom_ca)
         try:
             req_headers: dict[str, str] = {}
             if content_type is not None:
@@ -109,6 +152,34 @@ class V2Client:
             return resp.status, raw, resp_headers
         finally:
             conn.close()
+
+    def _download_with_redirect(self, path: str, *, context: str) -> bytes:
+        """GET a V2 output path, following up to 2 object-storage redirects without Authorization."""
+        status, raw, resp_headers = self._request_raw(
+            "GET",
+            path,
+            expected=(200, 302, 303, 307, 308),
+            authenticated=True,
+            use_custom_ca=True,
+        )
+        redirects = 0
+        while status in _REDIRECT_STATUSES:
+            redirects += 1
+            if redirects > _MAX_DOWNLOAD_REDIRECTS:
+                raise ClientError(f"{context}: exceeded maximum redirect count ({_MAX_DOWNLOAD_REDIRECTS})")
+            location = resp_headers.get("location")
+            if not location:
+                raise ClientError(f"{context}: HTTP {status} redirect missing Location header", status=status)
+            _validate_redirect_url(location)
+            status, raw, resp_headers = self._request_raw(
+                "GET",
+                location,
+                expected=(200, 302, 303, 307, 308),
+                authenticated=False,
+                target_url=location,
+                use_custom_ca=False,
+            )
+        return raw
 
     def _request_json(
         self,
@@ -174,6 +245,7 @@ class V2Client:
             expected=(200, 201, 204),
             authenticated=same_origin,
             target_url=put_url,
+            use_custom_ca=same_origin,
         )
         if not raw:
             return {"status": "uploaded", "size_bytes": len(data)}
@@ -278,24 +350,27 @@ class V2Client:
         if include_world_joints is not None:
             params["include_world_joints"] = "true" if include_world_joints else "false"
         qs = urllib.parse.urlencode(params)
-        _, raw, _ = self._request_raw(
-            "GET",
+        raw = self._download_with_redirect(
             f"/api/v2/jobs/{job_id}/outputs/motion?{qs}",
-            expected=(200,),
+            context="download_motion",
         )
         if output_format == "npz":
             return raw
         return _parse_json_body(raw, context="download_motion")
 
     def download_semantics(self, job_id: str) -> dict[str, Any]:
-        return self._request_json(
-            "GET", f"/api/v2/jobs/{job_id}/outputs/semantics", expected=(200,)
+        raw = self._download_with_redirect(
+            f"/api/v2/jobs/{job_id}/outputs/semantics",
+            context="download_semantics",
         )
+        return _parse_json_body(raw, context="download_semantics")
 
     def download_receipt(self, job_id: str) -> dict[str, Any]:
-        return self._request_json(
-            "GET", f"/api/v2/jobs/{job_id}/outputs/receipt", expected=(200,)
+        raw = self._download_with_redirect(
+            f"/api/v2/jobs/{job_id}/outputs/receipt",
+            context="download_receipt",
         )
+        return _parse_json_body(raw, context="download_receipt")
 
     def create_batch(
         self,

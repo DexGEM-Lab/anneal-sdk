@@ -15,7 +15,7 @@ def publisher(tmp_path):
     spec.loader.exec_module(module)
     dist = tmp_path / "dist"
     dist.mkdir()
-    names = ["anneal-1.0.0-py3-none-any.whl", "anneal-1.0.0.tar.gz"]
+    names = ["anneal-1.1.0-py3-none-any.whl", "anneal-1.1.0.tar.gz"]
     for name in names:
         (dist / name).write_bytes(("public fixture: " + name).encode())
     return module.ClientDownloads(tmp_path / "public"), dist, names
@@ -24,14 +24,14 @@ def publisher(tmp_path):
 def test_publication_index_and_checksums_use_one_explicit_100_release(publisher):
     publish, distributions, names = publisher
     publish.publish(distributions)
-    target = publish.output / "v1.0.0"
+    target = publish.output / "v1.1.0"
     index = (target / "index.html").read_text()
-    assert "https://anneal.dex-gem.com/client/v1.0.0/anneal-1.0.0-py3-none-any.whl" in index
-    assert "https://anneal.dex-gem.com/client/v1.0.0/anneal-1.0.0.tar.gz" in index
+    assert "https://anneal.dex-gem.com/client/v1.1.0/anneal-1.1.0-py3-none-any.whl" in index
+    assert "https://anneal.dex-gem.com/client/v1.1.0/anneal-1.1.0.tar.gz" in index
     # Escape the hyphen so the removed repository name stays absent from source searches.
     assert "anneal\x2dsdk" not in index
     commands = unescape(index)
-    base = "https://anneal.dex-gem.com/client/v1.0.0/"
+    base = "https://anneal.dex-gem.com/client/v1.1.0/"
     assert f'pip install "{base}{names[0]}"' in commands
     assert f'pip install "anneal[render] @ {base}{names[0]}"' in commands
     assert f'pip install "{base}{names[1]}"' in commands
