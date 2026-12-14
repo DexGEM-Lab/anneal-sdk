@@ -7,6 +7,12 @@
 > - Feedback & support: [GitHub Issues](https://github.com/DexGEM-Lab/anneal-sdk/issues) on `DexGEM-Lab/anneal-sdk` is the official tracker for bugs, annotation/model quality feedback, and feature requests.
 > - See [`NOTICE.md`](./NOTICE.md) for mirror policy.
 
+> [!IMPORTANT]
+> **Upgrade required for existing `anneal <= v1.0.x` users:** API v2 output downloads (`motion`, `semantics`, `receipt`) now return `307 Temporary Redirect` to pre-signed object-storage URLs. Older `anneal <= v1.0.x` clients do not follow `307` redirects and will fail when downloading outputs. Upgrade to `v1.1.0` and verify `anneal --version` reports `1.1.0`:
+> ```bash
+> python3 -m pip install --upgrade "git+https://github.com/DexGEM-Lab/anneal-sdk.git@v1.1.0"
+> ```
+
 Python 3.8+ SDK (`import anneal`) and CLI (`anneal`) for **Anneal Public API v2** — egocentric 3D hand motion, camera trajectory, and hierarchical semantic annotation, plus optional local offline visualization.
 
 Submission, polling, cancellation, and object-storage redirect downloads use only the Python standard library; no private repository or model/GPU dependency is required.
@@ -18,24 +24,24 @@ Install the standalone Python package from the public GitHub repository (**https
 ### From GitHub (recommended)
 
 ```bash
-# Core client (stdlib only, no numerical dependencies):
-python3 -m pip install "git+https://github.com/DexGEM-Lab/anneal-sdk.git@v1.1.0"
+# Core client (stdlib only, no numerical dependencies; use --upgrade if upgrading from <= v1.0.x):
+python3 -m pip install --upgrade "git+https://github.com/DexGEM-Lab/anneal-sdk.git@v1.1.0"
 
 # With optional offline visualization ([render]: numpy + opencv-python-headless):
-python3 -m pip install "anneal[render] @ git+https://github.com/DexGEM-Lab/anneal-sdk.git@v1.1.0"
+python3 -m pip install --upgrade "anneal[render] @ git+https://github.com/DexGEM-Lab/anneal-sdk.git@v1.1.0"
 ```
 
 ### Direct wheel or source download (`https://anneal.dex-gem.com/client/v1.1.0/`)
 
 ```bash
 # Core client (stdlib only, no numerical dependencies):
-python3 -m pip install "https://anneal.dex-gem.com/client/v1.1.0/anneal-1.1.0-py3-none-any.whl"
+python3 -m pip install --upgrade "https://anneal.dex-gem.com/client/v1.1.0/anneal-1.1.0-py3-none-any.whl"
 
 # With optional offline visualization ([render]: numpy + opencv-python-headless):
-python3 -m pip install "anneal[render] @ https://anneal.dex-gem.com/client/v1.1.0/anneal-1.1.0-py3-none-any.whl"
+python3 -m pip install --upgrade "anneal[render] @ https://anneal.dex-gem.com/client/v1.1.0/anneal-1.1.0-py3-none-any.whl"
 
 # Or install from the source tarball:
-python3 -m pip install "https://anneal.dex-gem.com/client/v1.1.0/anneal-1.1.0.tar.gz"
+python3 -m pip install --upgrade "https://anneal.dex-gem.com/client/v1.1.0/anneal-1.1.0.tar.gz"
 ```
 
 Verify installation:
