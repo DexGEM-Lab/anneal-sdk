@@ -242,6 +242,8 @@ def test_readme_documents_pure_v2_v110_contract_without_legacy_terms():
     assert "/api/v2/skill.md" in readme
     assert "/api/v2/openapi.json" in readme
     assert "307 Temporary Redirect" in readme
+    assert "v1.0.x" in readme
+    assert "pip install --upgrade" in readme
     for forbidden in (
         "16s",
         "16.067",
