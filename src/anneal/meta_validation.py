@@ -23,6 +23,11 @@ from .imu import (
     load_and_validate_imu,
     validate_imu_bytes,
 )
+from .media import (
+    UNSUPPORTED_ROTATION_ERROR_CODE,
+    MediaNormalizationError,
+    validate_video_rotation_policy,
+)
 from .transport import ClientError
 
 MIN_SOURCE_FPS = 5.0
@@ -342,6 +347,8 @@ def validate_submission_metadata(
     imu_summary: Optional[Dict[str, Any]] = None,
     source_fps: Union[int, float, None] = None,
     duration_seconds: Union[int, float, None] = None,
+    video_rotation: Optional[int] = None,
+    right_video_rotation: Optional[int] = None,
     strict: bool = False,
     check_calibration: bool = True,
 ) -> MetaPreflightResult:
@@ -475,6 +482,25 @@ def validate_submission_metadata(
             "Submission omits optional IMU data; "
             "head-pose BA refinement will use vision-only fallback.",
         )
+
+    if video_rotation is not None or right_video_rotation is not None:
+        has_cal = input_mode == "stereo" or intrinsics is not None or calibration is not None
+        has_imu_flag = imu is not None or effective_summary is not None
+        try:
+            validate_video_rotation_policy(
+                int(video_rotation or 0),
+                right_rotation=(
+                    int(right_video_rotation) if right_video_rotation is not None else None
+                ),
+                has_calibration=has_cal,
+                has_imu=has_imu_flag,
+            )
+        except MediaNormalizationError as exc:
+            raise MetaValidationError(
+                str(exc),
+                code=exc.code or UNSUPPORTED_ROTATION_ERROR_CODE,
+                field_name="video_rotation",
+            ) from exc
 
     if strict and warnings:
         first = warnings[0]

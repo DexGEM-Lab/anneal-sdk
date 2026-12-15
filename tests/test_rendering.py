@@ -1171,6 +1171,67 @@ class DagResultTests(unittest.TestCase):
         self.assertEqual(world.shape, (400, 640, 3))
         self.assertGreater(float(world[:, :, 0].mean()), float(world[:, :, 1].mean()))
 
+    def test_tabletop_roll_degeneration_falls_back_and_body_never_flips_upward(self):
+        import numpy as np
+        renderer = importlib.import_module("ego_anno.rendering.render_ego_json_overlay")
+        body_pane = importlib.import_module("ego_anno.rendering.body_pane")
+
+        count = 120
+        t = np.linspace(0.0, 1.0, count)
+        true_up = np.array([0.0, -1.0, 0.0])
+        # 1. Near-stationary tabletop clip with coupled ±12 deg roll & ±6 deg yaw:
+        #    must reject the degenerate eigen axis and fall back to forward-down gravity.
+        poses_table, _ = self.synthetic_clip(
+            count,
+            yaw=np.radians(6.0) * np.sin(2.0 * np.pi * t),
+            pitch=np.full(count, np.radians(50.0)),
+            roll=np.radians(12.0) * np.sin(2.0 * np.pi * t),
+            centres=np.zeros((count, 3)),
+            true_up=true_up,
+        )
+        # Express relative to cam0 (as in real uncalibrated/no-IMU motion.json)
+        r0_inv = np.linalg.inv(poses_table[0])
+        poses_rel = np.einsum("ij,njk->nik", r0_inv, poses_table)
+        up_table, meta_table = renderer._estimate_world_up(poses_rel, np.ones(count, dtype=bool))
+        self.assertEqual(meta_table["branch"], "fallback")
+        mean_fwd = poses_rel[:, :3, 2].mean(axis=0)
+        mean_fwd /= np.linalg.norm(mean_fwd)
+        self.assertLess(float(np.dot(up_table, mean_fwd)), -0.2)
+
+        # 2. Pure optical-axis roll (±25 deg, 0 deg yaw) must also fall back.
+        poses_roll, _ = self.synthetic_clip(
+            count,
+            yaw=np.zeros(count),
+            pitch=np.full(count, np.radians(40.0)),
+            roll=np.radians(25.0) * np.sin(2.0 * np.pi * t),
+            centres=np.zeros((count, 3)),
+            true_up=true_up,
+        )
+        poses_roll_rel = np.einsum("ij,njk->nik", np.linalg.inv(poses_roll[0]), poses_roll)
+        up_roll, meta_roll = renderer._estimate_world_up(poses_roll_rel, np.ones(count, dtype=bool))
+        self.assertEqual(meta_roll["branch"], "fallback")
+        self.assertLess(float(np.dot(up_roll, poses_roll_rel[0, :3, 2])), -0.2)
+
+        # 3. reconstruct_body under steep upward pitch (+60 deg) keeps shoulders unflipped.
+        p = np.radians(-60.0)
+        right = np.array([1.0, 0.0, 0.0])
+        fwd = np.array([0.0, np.cos(p), -np.sin(p)])
+        down = np.cross(fwd, right)
+        rot_up60 = np.column_stack([right, down, fwd])
+        body = body_pane.reconstruct_body(
+            np.tile([0.0, 0.0, 1.5], (3, 1)),
+            np.tile(rot_up60, (3, 1, 1)),
+            {
+                "left": [np.array([-0.15, 0.35, 1.4])] * 3,
+                "right": [np.array([0.15, 0.35, 1.4])] * 3,
+            },
+            fps=15.0,
+        )
+        self.assertLess(float(body[0]["shoulder_left"][0]), 0.0)
+        self.assertGreater(float(body[0]["shoulder_right"][0]), 0.0)
+        self.assertLess(float(body[0]["hip_left"][0]), 0.0)
+        self.assertGreater(float(body[0]["hip_right"][0]), 0.0)
+
     def test_follow_track_keeps_the_fixture_scene_in_frame(self):
         import numpy as np
         renderer = importlib.import_module("ego_anno.rendering.render_ego_json_overlay")

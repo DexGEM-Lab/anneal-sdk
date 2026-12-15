@@ -33,6 +33,7 @@ from .transport import MAX_OBJECT_BYTES, ClientError
 TARGET_FPS = 15
 MIN_FRAMES = 31
 MAX_FRAMES = 241
+UNSUPPORTED_ROTATION_ERROR_CODE = "unsupported_video_rotation"
 MIN_SOURCE_FPS = 5.0
 MAX_SOURCE_FPS = 120.0
 FAST_PATH_FPS_TOL = 1e-3
@@ -208,22 +209,85 @@ def _parse_positive_int(raw: Any) -> Optional[int]:
     return value if (value is not None and value > 0) else None
 
 
+def _parse_rotation_degrees(raw: Any) -> Optional[int]:
+    deg = _parse_finite_float(raw)
+    if deg is None:
+        return None
+    return int(round(deg)) % 360
+
+
 def _parse_rotation(stream: dict[str, Any]) -> int:
-    raw_rot: Any = None
+    """Extract normalized clockwise display rotation degrees from ffprobe stream.
+
+    Checks Display Matrix ``side_data_list[*].rotation`` first, and falls back to
+    ``tags.rotate`` whenever side data is absent or zero so a ``0`` side-data entry
+    cannot mask a conflicting non-zero ``tags.rotate`` header.
+    """
     side_data = stream.get("side_data_list")
     if isinstance(side_data, list):
         for entry in side_data:
             if isinstance(entry, dict) and entry.get("rotation") is not None:
-                raw_rot = entry.get("rotation")
-                break
-    if raw_rot is None:
-        tags = stream.get("tags")
-        if isinstance(tags, dict) and tags.get("rotate") is not None:
-            raw_rot = tags.get("rotate")
-    deg = _parse_finite_float(raw_rot)
-    if deg is None:
-        return 0
-    return int(round(deg)) % 360
+                parsed = _parse_rotation_degrees(entry.get("rotation"))
+                if parsed is not None and parsed != 0:
+                    return parsed
+    tags = stream.get("tags")
+    if isinstance(tags, dict) and tags.get("rotate") is not None:
+        parsed = _parse_rotation_degrees(tags.get("rotate"))
+        if parsed is not None and parsed != 0:
+            return parsed
+    return 0
+
+
+def display_dimensions(width: int, height: int, rotation: int) -> tuple[int, int]:
+    """Return upright display ``(width, height)`` after applying clockwise display rotation."""
+    norm = int(rotation) % 360
+    if norm in (90, 270):
+        return int(height), int(width)
+    return int(width), int(height)
+
+
+def validate_video_rotation_policy(
+    left_rotation: int,
+    *,
+    right_rotation: Optional[int] = None,
+    has_calibration: bool = False,
+    has_imu: bool = False,
+) -> int:
+    """Enforce Anneal Option A display-rotation policy and return normalized degrees."""
+    left_deg = int(left_rotation) % 360
+    if left_deg % 90 != 0:
+        raise MediaNormalizationError(
+            f"Video has unsupported display rotation metadata ({left_deg} deg). "
+            "Only 0/90/180/270 deg display rotation is supported.",
+            code=UNSUPPORTED_ROTATION_ERROR_CODE,
+        )
+    right_deg: Optional[int] = None
+    if right_rotation is not None:
+        right_deg = int(right_rotation) % 360
+        if right_deg % 90 != 0:
+            raise MediaNormalizationError(
+                f"Video has unsupported display rotation metadata ({right_deg} deg). "
+                "Only 0/90/180/270 deg display rotation is supported.",
+                code=UNSUPPORTED_ROTATION_ERROR_CODE,
+            )
+        if right_deg != left_deg:
+            raise MediaNormalizationError(
+                f"stereo_media_mismatch: left (rotation={left_deg} deg) and "
+                f"right (rotation={right_deg} deg) video display rotation metadata do not match.",
+                code="stereo_media_mismatch",
+            )
+    if (left_deg != 0 or (right_deg is not None and right_deg != 0)) and (
+        has_calibration or has_imu
+    ):
+        deg = left_deg if left_deg != 0 else int(right_deg or 0)
+        raise MediaNormalizationError(
+            f"Video has non-zero display rotation metadata ({deg} deg) with camera calibration "
+            "or IMU attached. Bake the video to 0 deg upright and transform camera intrinsics "
+            "(width, height, fx, fy, cx, cy) and IMU extrinsics to the upright pixel frame "
+            "before submitting.",
+            code=UNSUPPORTED_ROTATION_ERROR_CODE,
+        )
+    return left_deg
 
 
 def _drain_pipe(
@@ -587,7 +651,9 @@ def _probe_first_frame_start_time(path: Path, ffprobe: str) -> Optional[Fraction
 
 
 def _looks_15fps_media_candidate(info: StreamInfo) -> bool:
-    """Return True whenever a clip's FPS and duration match a 15 fps fast-path candidate."""
+    """Return True whenever a clip's FPS, duration, and 0-deg rotation match a 15 fps fast-path candidate."""
+    if info.rotation != 0:
+        return False
     candidate_fps = info.avg_fps if info.avg_fps is not None else info.effective_fps
     if candidate_fps is None:
         return False
@@ -627,6 +693,7 @@ def _probe_strict_cfr_15(path: Path, ffprobe: str) -> Optional[dict[str, Any]]:
         "-show_streams",
         "-show_entries",
         "stream=width,height,avg_frame_rate,r_frame_rate,time_base,duration_ts:"
+        "stream_tags=rotate:stream_side_data=rotation:"
         "frame=best_effort_timestamp,width,height",
         "-of",
         "json",
@@ -691,6 +758,7 @@ def _probe_strict_cfr_15(path: Path, ffprobe: str) -> Optional[dict[str, Any]]:
         "fps": fps,
         "width": dimensions[0][0],
         "height": dimensions[0][1],
+        "rotation": _parse_rotation(stream),
         "time_base": str(tick),
         "source_start_pts": pts[0],
         "relative_pts": relative_pts,
@@ -736,8 +804,9 @@ def _build_transcode_command(
     *,
     threads: int,
     cfr_flag: list[str],
+    bake_rotation: bool = True,
 ) -> list[str]:
-    return [
+    cmd = [
         ffmpeg,
         "-v",
         "error",
@@ -745,38 +814,53 @@ def _build_transcode_command(
         "-n",
         "-protocol_whitelist",
         "file,pipe",
-        "-noautorotate",
-        "-threads",
-        str(threads),
-        "-i",
-        str(src.resolve()),
-        "-map",
-        "0:v:0",
-        "-filter_threads",
-        str(threads),
-        "-vf",
-        "setpts=PTS-STARTPTS,fps=15:start_time=0:round=near",
-        *cfr_flag,
-        "-video_track_timescale",
-        "15360",
-        "-c:v",
-        "libx264",
-        "-threads",
-        str(threads),
-        "-preset",
-        "veryfast",
-        "-crf",
-        "18",
-        "-pix_fmt",
-        "yuv420p",
-        "-movflags",
-        "+faststart",
-        "-an",
-        str(dst.resolve()),
     ]
+    if not bake_rotation:
+        cmd.append("-noautorotate")
+    cmd.extend(
+        [
+            "-threads",
+            str(threads),
+            "-i",
+            str(src.resolve()),
+            "-map",
+            "0:v:0",
+            "-filter_threads",
+            str(threads),
+            "-vf",
+            "setpts=PTS-STARTPTS,fps=15:start_time=0:round=near",
+            *cfr_flag,
+            "-video_track_timescale",
+            "15360",
+            "-c:v",
+            "libx264",
+            "-threads",
+            str(threads),
+            "-preset",
+            "veryfast",
+            "-crf",
+            "18",
+            "-pix_fmt",
+            "yuv420p",
+            "-movflags",
+            "+faststart",
+            "-an",
+        ]
+    )
+    if bake_rotation:
+        cmd.extend(["-metadata:s:v:0", "rotate="])
+    cmd.append(str(dst.resolve()))
+    return cmd
 
 
-def _transcode_to_15fps_cfr(src: Path, dst: Path, ffmpeg: str, *, threads: int) -> None:
+def _transcode_to_15fps_cfr(
+    src: Path,
+    dst: Path,
+    ffmpeg: str,
+    *,
+    threads: int,
+    bake_rotation: bool = True,
+) -> None:
     cfr_flag = _cfr_mode_flag(ffmpeg)
     for attempt in range(2):
         if attempt > 0 and dst.exists():
@@ -784,7 +868,9 @@ def _transcode_to_15fps_cfr(src: Path, dst: Path, ffmpeg: str, *, threads: int) 
                 dst.unlink()
             except OSError:
                 pass
-        command = _build_transcode_command(ffmpeg, src, dst, threads=threads, cfr_flag=cfr_flag)
+        command = _build_transcode_command(
+            ffmpeg, src, dst, threads=threads, cfr_flag=cfr_flag, bake_rotation=bake_rotation
+        )
         try:
             returncode, _, stderr_bytes, timed_out, _ = _run_bounded_command(
                 command,
@@ -835,9 +921,16 @@ def normalize_long_video_to_15fps_cfr(
     ffprobe: str,
     info: Optional[StreamInfo] = None,
     threads: Optional[int] = None,
+    has_calibration: bool = False,
+    has_imu: bool = False,
 ) -> int:
     """Normalize an arbitrarily long clip (>16s) once to 15 fps CFR and return exact frame count."""
     stream_info = info if info is not None else probe_stream(src, ffprobe)
+    validate_video_rotation_policy(
+        stream_info.rotation,
+        has_calibration=has_calibration,
+        has_imu=has_imu,
+    )
     if stream_info.width % 2 != 0 or stream_info.height % 2 != 0:
         raise MediaNormalizationError(
             f"video_normalization_failed: {stream_info.path.name} has odd dimensions "
@@ -854,8 +947,14 @@ def normalize_long_video_to_15fps_cfr(
             code="unsupported_source_fps",
         )
     worker_threads = threads if threads is not None else min(4, os.cpu_count() or 1)
-    _transcode_to_15fps_cfr(src, dst, ffmpeg, threads=worker_threads)
+    _transcode_to_15fps_cfr(src, dst, ffmpeg, threads=worker_threads, bake_rotation=True)
     norm_info = probe_stream(dst, ffprobe)
+    if norm_info.rotation != 0:
+        raise MediaNormalizationError(
+            f"video_normalization_failed: normalized video {dst.name} retained non-zero "
+            f"display rotation metadata ({norm_info.rotation} deg).",
+            code="video_normalization_failed",
+        )
     if norm_info.nb_frames is not None and norm_info.nb_frames > 0:
         return norm_info.nb_frames
     counted = count_video_frames(dst, ffprobe)
@@ -1047,6 +1146,8 @@ def normalize_for_submit(
     save_dir: Optional[str | os.PathLike[str]] = None,
     stderr: Optional[TextIO] = None,
     extra_payload_bytes: int = 0,
+    has_calibration: bool = False,
+    has_imu: bool = False,
 ) -> NormalizationResult:
     """Validate and normalize input video(s) to 15 fps CFR before upload.
 
@@ -1087,7 +1188,7 @@ def normalize_for_submit(
     left_info = probe_stream(left_path, ffprobe)
     right_info = probe_stream(right_path, ffprobe) if right_path is not None else None
 
-    # Stereo dimension and rotation checks apply before fast-path or transcoding.
+    # Stereo dimension and rotation policy checks apply before fast-path or transcoding.
     if right_info is not None:
         if (left_info.width, left_info.height) != (right_info.width, right_info.height):
             raise MediaNormalizationError(
@@ -1095,12 +1196,12 @@ def normalize_for_submit(
                 f"right ({right_info.width}x{right_info.height}) video resolutions do not match.",
                 code="stereo_media_mismatch",
             )
-        if left_info.rotation != right_info.rotation:
-            raise MediaNormalizationError(
-                f"stereo_media_mismatch: left (rotation={left_info.rotation}°) and "
-                f"right (rotation={right_info.rotation}°) video display rotation metadata do not match.",
-                code="stereo_media_mismatch",
-            )
+    validate_video_rotation_policy(
+        left_info.rotation,
+        right_rotation=(right_info.rotation if right_info is not None else None),
+        has_calibration=(has_calibration or input_mode == "stereo"),
+        has_imu=has_imu,
+    )
 
     # Zero-reencode fast path (preserves byte-identical 15 fps CFR inputs within 64 MiB).
     extra_bytes = max(0, int(extra_payload_bytes))
@@ -1282,11 +1383,18 @@ def normalize_for_submit(
                 "video_normalization_failed: normalized left video could not be verified.",
                 code="video_normalization_failed",
             )
-        if (verified_left["width"], verified_left["height"]) != (left_info.width, left_info.height):
+        expected_left_wh = display_dimensions(left_info.width, left_info.height, left_info.rotation)
+        if (verified_left["width"], verified_left["height"]) != expected_left_wh:
             raise MediaNormalizationError(
                 f"video_normalization_failed: normalized left dimensions "
-                f"({verified_left['width']}x{verified_left['height']}) differ from source "
-                f"({left_info.width}x{left_info.height}); refusing geometry-altering transcode.",
+                f"({verified_left['width']}x{verified_left['height']}) differ from expected upright "
+                f"dimensions ({expected_left_wh[0]}x{expected_left_wh[1]}); refusing geometry-altering transcode.",
+                code="video_normalization_failed",
+            )
+        if int(verified_left.get("rotation") or 0) != 0:
+            raise MediaNormalizationError(
+                f"video_normalization_failed: normalized left video retained non-zero display "
+                f"rotation ({verified_left.get('rotation')} deg).",
                 code="video_normalization_failed",
             )
         if not (MIN_FRAMES <= verified_left["frame_count"] <= MAX_FRAMES):
@@ -1310,11 +1418,20 @@ def normalize_for_submit(
                     "video_normalization_failed: normalized right video could not be verified.",
                     code="video_normalization_failed",
                 )
-            if (verified_right["width"], verified_right["height"]) != (right_info.width, right_info.height):
+            expected_right_wh = display_dimensions(
+                right_info.width, right_info.height, right_info.rotation
+            )
+            if (verified_right["width"], verified_right["height"]) != expected_right_wh:
                 raise MediaNormalizationError(
                     f"video_normalization_failed: normalized right dimensions "
-                    f"({verified_right['width']}x{verified_right['height']}) differ from source "
-                    f"({right_info.width}x{right_info.height}); refusing geometry-altering transcode.",
+                    f"({verified_right['width']}x{verified_right['height']}) differ from expected upright "
+                    f"dimensions ({expected_right_wh[0]}x{expected_right_wh[1]}); refusing geometry-altering transcode.",
+                    code="video_normalization_failed",
+                )
+            if int(verified_right.get("rotation") or 0) != 0:
+                raise MediaNormalizationError(
+                    f"video_normalization_failed: normalized right video retained non-zero display "
+                    f"rotation ({verified_right.get('rotation')} deg).",
                     code="video_normalization_failed",
                 )
             if not (MIN_FRAMES <= verified_right["frame_count"] <= MAX_FRAMES):

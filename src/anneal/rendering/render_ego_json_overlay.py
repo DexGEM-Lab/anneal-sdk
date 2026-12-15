@@ -1143,17 +1143,34 @@ def _estimate_world_up(poses: np.ndarray, pose_valid: np.ndarray,
     # and their quotient is noise, not conditioning.
     smallest = max(float(eigenvalues[0]), 1e-4 * max(float(eigenvalues[2]), 1e-12))
     ratio = float(eigenvalues[1]) / smallest
-    # lambda_1 / lambda_0 >= 4 means the second-smallest spread is at least twice
-    # the residual: the yaw variation has to exceed the roll noise before the
-    # eigenvector is trusted. When roll dominates instead, the right axes sweep
-    # around the camera forward and the eigenvector collapses onto that forward
-    # axis, i.e. a head pitch near 90 deg; a head camera at a work surface pitches
-    # 20-60 deg, so a candidate implying more than 75 deg is rejected too.
+    spread = float(eigenvalues[1]) / max(float(eigenvalues[2]), 1e-12)
+    # Trust the smallest eigenvector only when:
+    # 1. lambda_1 / max(lambda_0, 1e-4 * lambda_2) >= 4.0 (yaw spread exceeds roll residual);
+    # 2. lambda_1 / lambda_2 >= 0.015 (minimum rotational excitation; rejects near-stationary
+    #    clips where tiny roll wobble inflates `ratio`);
+    # 3. signed head pitch in [-75 deg, +15 deg] (OpenCV RDF: looking down gives negative
+    #    dot(up, mean_forward); rejects optical-axis collapse pointing up at the ceiling);
+    # 4. horizontal heading yaw circular variance around `candidate` >= 0.012 (distinguishes
+    #    real heading yaw from roll around the optical axis).
     candidate = _normalize(eigenvectors[:, 0], -mean_down)
     if float(np.dot(candidate, mean_down)) > 0.0:
         candidate = -candidate
-    implied_pitch = math.degrees(math.asin(min(1.0, abs(float(np.dot(candidate, mean_forward))))))
-    if ratio >= 4.0 and implied_pitch <= 75.0:
+    forward_up_dot = max(-1.0, min(1.0, float(np.dot(candidate, mean_forward))))
+    signed_up_pitch = math.degrees(math.asin(forward_up_dot))
+    horiz = forwards - np.outer(forwards @ candidate, candidate)
+    horiz_norms = np.linalg.norm(horiz, axis=1)
+    valid_horiz = horiz_norms > 1e-3
+    if bool(np.any(valid_horiz)):
+        unit_horiz = horiz[valid_horiz] / horiz_norms[valid_horiz, None]
+        yaw_variance = float(1.0 - np.linalg.norm(unit_horiz.mean(axis=0)))
+    else:
+        yaw_variance = 0.0
+    if (
+        ratio >= 4.0
+        and spread >= 0.015
+        and -75.0 <= signed_up_pitch <= 15.0
+        and yaw_variance >= 0.012
+    ):
         up = candidate
         branch = "eigen"
     else:
@@ -1168,7 +1185,14 @@ def _estimate_world_up(poses: np.ndarray, pose_valid: np.ndarray,
         # Forward-down: the camera forward has a negative component along up.
         up = min(candidates, key=lambda candidate: float(np.dot(candidate, mean_forward)))
         branch = "fallback"
-    return up, {"branch": branch, "eigen_ratio": ratio, "eigenvalues": [float(v) for v in eigenvalues]}
+    return up, {
+        "branch": branch,
+        "eigen_ratio": ratio,
+        "eigen_spread": spread,
+        "signed_up_pitch_deg": signed_up_pitch,
+        "yaw_variance": yaw_variance,
+        "eigenvalues": [float(v) for v in eigenvalues],
+    }
 
 
 def _horizontal_basis(up: np.ndarray, forward_hint: np.ndarray) -> tuple[np.ndarray, np.ndarray]:

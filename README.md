@@ -1,16 +1,16 @@
-# Anneal client 1.1.0
+# Anneal client 1.1.1
 
 > **Read-only release mirror**: This repository (`DexGEM-Lab/anneal-sdk`) is an automated read-only release mirror generated from Anneal's single-source SDK package.
 >
-> - Install wheel from GitHub Releases: `python3 -m pip install "https://github.com/DexGEM-Lab/anneal-sdk/releases/download/v1.1.0/anneal-1.1.0-py3-none-any.whl"`
+> - Install wheel from GitHub Releases: `python3 -m pip install "https://github.com/DexGEM-Lab/anneal-sdk/releases/download/v1.1.1/anneal-1.1.1-py3-none-any.whl"`
 > - Or clone and install: `git clone https://github.com/DexGEM-Lab/anneal-sdk.git && cd anneal-sdk && python3 -m pip install .`
 > - Feedback & support: [GitHub Issues](https://github.com/DexGEM-Lab/anneal-sdk/issues) on `DexGEM-Lab/anneal-sdk` is the official tracker for bugs, annotation/model quality feedback, and feature requests.
 > - See [`NOTICE.md`](./NOTICE.md) for mirror policy.
 
 > [!IMPORTANT]
-> **Upgrade required for existing `anneal <= v1.0.x` users:** API v2 output downloads (`motion`, `semantics`, `receipt`) now return `307 Temporary Redirect` to pre-signed object-storage URLs. Older `anneal <= v1.0.x` clients do not follow `307` redirects and will fail when downloading outputs. Upgrade to `v1.1.0` and verify `anneal --version` reports `1.1.0`:
+> **Upgrade required for existing `anneal <= v1.0.x` users:** API v2 output downloads (`motion`, `semantics`, `receipt`) now return `307 Temporary Redirect` to pre-signed object-storage URLs. Older `anneal <= v1.0.x` clients do not follow `307` redirects and will fail when downloading outputs. Upgrade to `v1.1.1` and verify `anneal --version` reports `1.1.1`:
 > ```bash
-> python3 -m pip install --upgrade "git+https://github.com/DexGEM-Lab/anneal-sdk.git@v1.1.0"
+> python3 -m pip install --upgrade "git+https://github.com/DexGEM-Lab/anneal-sdk.git@v1.1.1"
 > ```
 
 Python 3.8+ SDK (`import anneal`) and CLI (`anneal`) for **Anneal Public API v2** — egocentric 3D hand motion, camera trajectory, and hierarchical semantic annotation, plus optional local offline visualization.
@@ -25,23 +25,23 @@ Install the standalone Python package from the public GitHub repository (**https
 
 ```bash
 # Core client (stdlib only, no numerical dependencies; use --upgrade if upgrading from <= v1.0.x):
-python3 -m pip install --upgrade "git+https://github.com/DexGEM-Lab/anneal-sdk.git@v1.1.0"
+python3 -m pip install --upgrade "git+https://github.com/DexGEM-Lab/anneal-sdk.git@v1.1.1"
 
 # With optional offline visualization ([render]: numpy + opencv-python-headless):
-python3 -m pip install --upgrade "anneal[render] @ git+https://github.com/DexGEM-Lab/anneal-sdk.git@v1.1.0"
+python3 -m pip install --upgrade "anneal[render] @ git+https://github.com/DexGEM-Lab/anneal-sdk.git@v1.1.1"
 ```
 
-### Direct wheel or source download (`https://anneal.dex-gem.com/client/v1.1.0/`)
+### Direct wheel or source download (`https://anneal.dex-gem.com/client/v1.1.1/`)
 
 ```bash
 # Core client (stdlib only, no numerical dependencies):
-python3 -m pip install --upgrade "https://anneal.dex-gem.com/client/v1.1.0/anneal-1.1.0-py3-none-any.whl"
+python3 -m pip install --upgrade "https://anneal.dex-gem.com/client/v1.1.1/anneal-1.1.1-py3-none-any.whl"
 
 # With optional offline visualization ([render]: numpy + opencv-python-headless):
-python3 -m pip install --upgrade "anneal[render] @ https://anneal.dex-gem.com/client/v1.1.0/anneal-1.1.0-py3-none-any.whl"
+python3 -m pip install --upgrade "anneal[render] @ https://anneal.dex-gem.com/client/v1.1.1/anneal-1.1.1-py3-none-any.whl"
 
 # Or install from the source tarball:
-python3 -m pip install --upgrade "https://anneal.dex-gem.com/client/v1.1.0/anneal-1.1.0.tar.gz"
+python3 -m pip install --upgrade "https://anneal.dex-gem.com/client/v1.1.1/anneal-1.1.1.tar.gz"
 ```
 
 Verify installation:
@@ -130,6 +130,9 @@ Query `GET /api/v2/capabilities` (`client.v2.capabilities()`) for authoritative 
 - **Duration**: **2.1 s – 600 s** (up to 10 minutes per job).
 - **Resolution**: up to **4096 × 4096**.
 - **File size**: up to **2 GiB** per file (`.mp4`, `.mov`, `.mkv`, `.webm`).
+- **Display rotation**:
+  - Uncalibrated non-IMU monocular MP4/MOV clips with standard `90°`/`180°`/`270°` display rotation metadata are baked upright to `0°` (`receipt.input_summary.rotation_baked=true`, `source_rotation_deg`). All `anneal.motion.v2` outputs align to the display-oriented upright frame; callers decoding the original source MP4 via PyAV/decord must apply display rotation or use upright media to match `camera.source_size_wh`.
+  - Clips with camera calibration, stereo mode, or IMU attached and non-zero display rotation (or any non-90° rotation angle) are rejected with `unsupported_video_rotation`; bake the video to `0°` upright and transform camera intrinsics and IMU extrinsics to the upright pixel frame before submitting.
 - **Camera modes**:
   - `monocular`: `video_left`, plus optional pinhole intrinsics `calibration` JSON (`{"fx": ..., "fy": ..., "cx": ..., "cy": ..., "image_size": [W, H]}` or `{"K": ..., "image_size": [W, H]}` / `{"source_K": ..., "source_size_wh": [W, H]}`) and optional head IMU.
   - `stereo`: synchronized `video_left` + `video_right`, stereo `calibration` JSON, and optional head IMU.
@@ -144,7 +147,7 @@ JSON Schemas: `GET /api/v2/schemas/{name}`:
 - **`anneal.job.v2`**: job lifecycle (`queued`, `preprocessing`, `running`, `succeeded`, `failed`, `canceling`, `canceled`), `progress` (`stage`, `percent`), `billing`, `outputs`, and structured `error`.
 - **`anneal.motion.v2`**: OpenCV RDF (`+X` right, `+Y` down, `+Z` forward) in meters, frame-0 world origin, `camera_poses` (`poses`, `relative_deltas`, `refined_by`), and `hands` (`mano_21` `wrist_pose_camera`, `joints_camera_m`, optional `joints_world_m`). Available as JSON or compressed `.npz`.
 - **`anneal.semantics.v2`**: source-video half-open `[start_sec, end_sec)` timeline with hierarchical `activities` and fully expanded bilateral `atomic_actions` (`left_hand`, `right_hand`, `bimanual`, `summary`).
-- **`anneal.receipt.v2`**: `input_summary`, `processing` (`trajectory_refinement`, `model_version`), `billing`, `outputs`, and `warnings`.
+- **`anneal.receipt.v2`**: `input_summary` (including optional `rotation_baked` and `source_rotation_deg`), `processing` (`trajectory_refinement`, `model_version`), `billing`, `outputs`, and `warnings` (including non-blocking `imu_gravity_inverted` when IMU specific force indicates a 180° inverted camera mount).
 
 ## Local offline rendering
 

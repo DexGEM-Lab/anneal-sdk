@@ -510,7 +510,7 @@ def test_status_and_native_index_are_owner_webkey_bound(network):
     api = ego_anno.EgoAnnoClient(WEB_KEY)
     assert api.status(JOB) == doc
     assert api.results(IDEM, after="previous+page") == listing
-    assert opened[0][1].writes[0] == ("request", "GET", client.job_path(JOB))
+    assert opened[0][1].writes[0] == ("request", "GET", client.v2_job_path(JOB))
     assert opened[1][1].writes[0] == ("request", "GET", "/uploads/" + IDEM + "/results?after=previous%2Bpage")
     assert all(fields(c)["authorization"] == "Bearer " + WEB_KEY for _, c, _ in opened)
 
@@ -682,7 +682,7 @@ def test_anneal_brand_cli_prog_and_env_key_precedence(monkeypatch, capsys):
     assert metadata["project"]["scripts"]["ego-anno"] == "anneal.cli:main"
     assert metadata["project"]["scripts"]["anneal"] == "anneal.cli:main"
     assert metadata["project"]["dependencies"] == []
-    assert metadata["project"]["version"] == ego_anno.__version__ == "1.1.0"
+    assert metadata["project"]["version"] == ego_anno.__version__ == "1.1.1"
 
 
 def test_cli_help_omits_retired_server_render_subcommands(capsys):

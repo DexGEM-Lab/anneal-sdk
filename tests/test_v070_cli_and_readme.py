@@ -53,18 +53,27 @@ def test_results_and_download_artifact_prefer_job_id_artifacts_with_404_fallback
             {"name": "ar-wgo.json", "path": "ar/wgo.json", "bytes": 8, "sha256": "b" * 64},
         ],
     }
-    queues["anneal.dex-gem.com"] = [Response(200, json.dumps(listing).encode())]
+    queues["anneal.dex-gem.com"] = [
+        Response(404, b'{"error":{"code":"not_found"}}'),
+        Response(200, json.dumps(listing).encode()),
+    ]
     api = ego_anno.EgoAnnoClient(WEB_KEY)
     out = api.results(JOB)
     assert out == {"files": listing["files"], "next": ""}
-    assert opened[0][1].writes[0] == ("request", "GET", f"/api/v1/annotation-jobs/{JOB}/artifacts")
+    assert opened[0][1].writes[0] == ("request", "GET", f"/api/v2/jobs/{JOB}")
+    assert opened[1][1].writes[0] == ("request", "GET", f"/api/v1/annotation-jobs/{JOB}/artifacts")
 
     # 404 fallback to legacy /uploads/{upload_id}/results
     legacy = {"files": [{"name": "dm-native-result.json", "bytes": 12, "sha256": "a" * 64}], "next": ""}
-    queues["anneal.dex-gem.com"] = [Response(404, b'{"error":{"code":"not_found"}}'), Response(200, json.dumps(legacy).encode())]
+    queues["anneal.dex-gem.com"] = [
+        Response(404, b'{"error":{"code":"not_found"}}'),
+        Response(404, b'{"error":{"code":"not_found"}}'),
+        Response(200, json.dumps(legacy).encode()),
+    ]
     assert api.results(IDEM) == legacy
-    assert opened[1][1].writes[0] == ("request", "GET", f"/api/v1/annotation-jobs/{IDEM}/artifacts")
-    assert opened[2][1].writes[0] == ("request", "GET", f"/uploads/{IDEM}/results")
+    assert opened[2][1].writes[0] == ("request", "GET", f"/api/v2/jobs/{IDEM}")
+    assert opened[3][1].writes[0] == ("request", "GET", f"/api/v1/annotation-jobs/{IDEM}/artifacts")
+    assert opened[4][1].writes[0] == ("request", "GET", f"/uploads/{IDEM}/results")
 
     # Slash artifact path accepted via /artifacts/dm/native-result.json
     payload = b'{"ok":true}'
@@ -76,7 +85,7 @@ def test_results_and_download_artifact_prefer_job_id_artifacts_with_404_fallback
     dest = tmp_path / "dm.json"
     api.download_artifact(JOB, "dm/native-result.json", dest)
     assert dest.read_bytes() == payload
-    assert opened[3][1].writes[0] == ("request", "GET", f"/api/v1/annotation-jobs/{JOB}/artifacts/dm/native-result.json")
+    assert opened[5][1].writes[0] == ("request", "GET", f"/api/v1/annotation-jobs/{JOB}/artifacts/dm/native-result.json")
 
     # 404 fallback on download_artifact when passing legacy upload_id
     queues["anneal.dex-gem.com"] = [
@@ -87,8 +96,8 @@ def test_results_and_download_artifact_prefer_job_id_artifacts_with_404_fallback
     dest2 = tmp_path / "dm2.json"
     api.download_artifact(IDEM, "dm-native-result.json", dest2)
     assert dest2.read_bytes() == payload
-    assert opened[5][1].writes[0] == ("request", "GET", f"/api/v1/annotation-jobs/{IDEM}/artifacts/dm-native-result.json")
-    assert opened[6][1].writes[0] == ("request", "GET", f"/uploads/{IDEM}/results/dm-native-result.json")
+    assert opened[7][1].writes[0] == ("request", "GET", f"/api/v1/annotation-jobs/{IDEM}/artifacts/dm-native-result.json")
+    assert opened[8][1].writes[0] == ("request", "GET", f"/uploads/{IDEM}/results/dm-native-result.json")
 
 
 def test_download_all_fetches_receipt_and_all_listed_artifacts(network, tmp_path):  # noqa: F811 — imported pytest fixture
@@ -108,8 +117,10 @@ def test_download_all_fetches_receipt_and_all_listed_artifacts(network, tmp_path
         ],
     }
     queues["anneal.dex-gem.com"] = [
-        Response(307, headers={"Location": DOWNLOAD_URL, "X-Content-Bytes": str(len(receipt)), "X-Content-Sha256": receipt_sha}),
+        Response(404, b'{"error":{"code":"not_found"}}'),
         Response(200, json.dumps(listing).encode()),
+        Response(404, b'{"error":{"code":"not_found"}}'),
+        Response(307, headers={"Location": DOWNLOAD_URL, "X-Content-Bytes": str(len(receipt)), "X-Content-Sha256": receipt_sha}),
         Response(307, headers={"Location": DOWNLOAD_URL, "X-Content-Bytes": str(len(dm)), "X-Content-Sha256": dm_sha}),
         Response(307, headers={"Location": DOWNLOAD_URL, "X-Content-Bytes": str(len(ar)), "X-Content-Sha256": ar_sha}),
     ]
@@ -146,8 +157,10 @@ def test_download_all_includes_optional_ar_activities_when_listed(network, tmp_p
         ],
     }
     queues["anneal.dex-gem.com"] = [
-        Response(307, headers={"Location": DOWNLOAD_URL, "X-Content-Bytes": str(len(receipt)), "X-Content-Sha256": receipt_sha}),
+        Response(404, b'{"error":{"code":"not_found"}}'),
         Response(200, json.dumps(listing).encode()),
+        Response(404, b'{"error":{"code":"not_found"}}'),
+        Response(307, headers={"Location": DOWNLOAD_URL, "X-Content-Bytes": str(len(receipt)), "X-Content-Sha256": receipt_sha}),
         Response(307, headers={"Location": DOWNLOAD_URL, "X-Content-Bytes": str(len(dm)), "X-Content-Sha256": dm_sha}),
         Response(307, headers={"Location": DOWNLOAD_URL, "X-Content-Bytes": str(len(ar)), "X-Content-Sha256": ar_sha}),
         Response(307, headers={"Location": DOWNLOAD_URL, "X-Content-Bytes": str(len(act)), "X-Content-Sha256": act_sha}),
@@ -237,8 +250,8 @@ def test_every_cli_example_in_readme_parses_cleanly(monkeypatch):
 
 def test_readme_documents_pure_v2_v110_contract_without_legacy_terms():
     readme = (Path(__file__).resolve().parents[1] / "README.md").read_text(encoding="utf-8")
-    assert "Anneal client 1.1.0" in readme
-    assert "anneal-1.1.0-py3-none-any.whl" in readme
+    assert "Anneal client 1.1.1" in readme
+    assert "anneal-1.1.1-py3-none-any.whl" in readme
     assert "/api/v2/skill.md" in readme
     assert "/api/v2/openapi.json" in readme
     assert "307 Temporary Redirect" in readme

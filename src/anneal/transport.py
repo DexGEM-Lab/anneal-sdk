@@ -3,6 +3,7 @@ import base64
 import hashlib
 import http.client
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -54,15 +55,22 @@ def service_address(url):
     return parsed.hostname, port
 
 
-def connect(service_url=SERVICE_URL, ca_file=None):
+def connect(service_url=SERVICE_URL, ca_file=None, timeout=120):
     """Verify hostname and chain before sending any key or request bytes.
 
     An explicit CA file applies only to the Web service, never to COS. There
     is deliberately no insecure-TLS, certificate-pin, or legacy-IP fallback.
     """
+    if (
+        isinstance(timeout, bool)
+        or not isinstance(timeout, (int, float))
+        or not math.isfinite(timeout)
+        or timeout <= 0
+    ):
+        raise ClientError("timeout must be a positive finite number")
     host, port = service_address(service_url)
     context = ssl.create_default_context(cafile=ca_file)
-    conn = http.client.HTTPSConnection(host, port, context=context, timeout=120)
+    conn = http.client.HTTPSConnection(host, port, context=context, timeout=timeout)
     try:
         conn.connect()
         return conn
@@ -343,6 +351,30 @@ def cos_connect(url, method):
     try:
         conn.connect()
         return conn, parsed.path + ("?" + parsed.query if parsed.query else "")
+    except BaseException:
+        conn.close()
+        raise
+
+
+def redirect_connect(parsed, timeout=120):
+    """Open a credential-free, system-CA connection for a validated v2 output redirect.
+
+    Lives in ``transport`` so ``SDKWireAudit`` observes every v2 redirect byte and header.
+    """
+    host = parsed.hostname
+    target = parsed.path + ("?" + parsed.query if parsed.query else "")
+    if (parsed.scheme or "").lower() == "http":
+        conn = http.client.HTTPConnection(host, parsed.port or 80, timeout=timeout)
+    else:
+        conn = http.client.HTTPSConnection(
+            host,
+            parsed.port or 443,
+            context=ssl.create_default_context(),
+            timeout=timeout,
+        )
+    try:
+        conn.connect()
+        return conn, target
     except BaseException:
         conn.close()
         raise

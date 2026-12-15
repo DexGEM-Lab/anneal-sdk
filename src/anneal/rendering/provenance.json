@@ -7,7 +7,7 @@
     {
       "source_path": "clusters/py312/render/src/render_pack/render_ego_json_overlay.py",
       "vendored_path": "render_ego_json_overlay.py",
-      "sha256": "377b7de7800ae0c8174724fa459c82e6bd7eb101f573c8248ea9205875c3c753"
+      "sha256": "e5ff04645ee15a1ff8fd51d059f3308fbdc2226914fc51b5281f0df0990937f5"
     },
     {
       "source_path": "clusters/py312/render/src/render_pack/cosmos_e2e.py",
@@ -17,7 +17,7 @@
     {
       "source_path": "originates in this client (Gallery-aligned 3D upper-body and hand inspection pane)",
       "vendored_path": "body_pane.py",
-      "sha256": "31f18f6426a7d09e248e83cc724321bfd22dc94e1a13ceecdf8196d0f3ee6f47"
+      "sha256": "7888f3333ad188540b05c0e8dfe2c61047a69f00e850355026ac099d8ce52cc8"
     },
     {
       "source_path": "originates in this client (AR label contract module)",

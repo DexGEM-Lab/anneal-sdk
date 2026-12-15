@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import http.client
 import json
+import math
 import mimetypes
 import time
 import urllib.parse
@@ -68,6 +69,34 @@ def _parse_json_body(raw: bytes, *, context: str) -> Any:
         raise ClientError(f"{context}: invalid JSON response ({exc})") from None
 
 
+def is_v2_job_ready(job: Any) -> bool:
+    """Return True when a v2 job status is succeeded, completed, settled, and outputs-ready."""
+    if not isinstance(job, dict) or job.get("status") != "succeeded":
+        return False
+    progress = job.get("progress")
+    if progress is not None:
+        if not isinstance(progress, dict) or progress.get("stage") != "completed":
+            return False
+    billing = job.get("billing")
+    if billing is not None:
+        if not isinstance(billing, dict) or billing.get("status") not in ("settled", "demo_free"):
+            return False
+    outputs = job.get("outputs")
+    if outputs is not None:
+        if not isinstance(outputs, dict):
+            return False
+        if not (
+            isinstance(outputs.get("motion_url"), str)
+            and outputs["motion_url"]
+            and isinstance(outputs.get("semantics_url"), str)
+            and outputs["semantics_url"]
+            and isinstance(outputs.get("receipt_url"), str)
+            and outputs["receipt_url"]
+        ):
+            return False
+    return True
+
+
 class V2Client:
     """Contract-first client for ``/api/v2/*`` endpoints."""
 
@@ -79,10 +108,17 @@ class V2Client:
         ca: str | None = None,
         timeout: float = 120.0,
     ) -> None:
+        if (
+            isinstance(timeout, bool)
+            or not isinstance(timeout, (int, float))
+            or not math.isfinite(timeout)
+            or timeout <= 0
+        ):
+            raise ClientError("timeout must be a positive finite number")
         self.api_key = api_key
         self.url = url.rstrip("/")
         self.ca = ca
-        self.timeout = timeout
+        self.timeout = float(timeout)
 
     def _open_connection(self, origin: str, *, use_custom_ca: bool = True) -> http.client.HTTPConnection:
         parsed = urllib.parse.urlsplit(origin)
@@ -94,7 +130,11 @@ class V2Client:
             )
             conn.connect()
             return conn
-        return connect(origin, ca_file=self.ca if use_custom_ca else None)
+        return connect(
+            origin,
+            ca_file=self.ca if use_custom_ca else None,
+            timeout=self.timeout,
+        )
 
     def _request_raw(
         self,
@@ -333,10 +373,13 @@ class V2Client:
         deadline = time.monotonic() + timeout
         while True:
             job = self.get_job(job_id)
-            if job.get("status") in TERMINAL_V2_STATUSES:
+            status = job.get("status")
+            if status in ("failed", "canceled"):
+                return job
+            if is_v2_job_ready(job):
                 return job
             if time.monotonic() >= deadline:
-                raise ClientError(f"Timed out waiting for job {job_id} (last status: {job.get('status')})")
+                raise ClientError(f"Timed out waiting for job {job_id} (last status: {status})")
             time.sleep(max(0.2, interval))
 
     def download_motion(
@@ -420,6 +463,36 @@ class V2Client:
         """High-level v2 submit: upload source file(s), finalize lease, create job, optionally wait."""
         left_p = Path(video_path)
         camera_mode = "stereo" if right_path is not None else "monocular"
+        # Optional local rotation fast-fail when calibration/stereo/IMU is attached and ffprobe is on PATH.
+        has_calibration = calibration_path is not None or camera_mode == "stereo"
+        has_imu = imu_path is not None
+        if has_calibration or has_imu:
+            from .media import (
+                MediaNormalizationError,
+                find_ffmpeg_tools,
+                probe_stream,
+                validate_video_rotation_policy,
+            )
+
+            _, ffprobe_bin = find_ffmpeg_tools()
+            if ffprobe_bin is not None:
+                try:
+                    left_info = probe_stream(left_p, ffprobe_bin)
+                    right_info = (
+                        probe_stream(Path(right_path), ffprobe_bin)
+                        if right_path is not None
+                        else None
+                    )
+                except MediaNormalizationError:
+                    left_info = None
+                    right_info = None
+                if left_info is not None:
+                    validate_video_rotation_policy(
+                        left_info.rotation,
+                        right_rotation=(right_info.rotation if right_info is not None else None),
+                        has_calibration=has_calibration,
+                        has_imu=has_imu,
+                    )
         file_entries: list[tuple[str, Path, bytes, str]] = []
         role_paths: list[tuple[str, Path | None]] = [
             ("video_left", left_p),

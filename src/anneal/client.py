@@ -27,14 +27,15 @@ from .media import (
     normalize_for_submit,
     normalize_long_video_to_15fps_cfr,
     probe_stream,
+    validate_video_rotation_policy,
 )
 from .meta_validation import validate_submission_metadata
 from .transport import (
     CHUNK_SIZE, SERVICE_URL, ClientError, Multipart, RetryableError,
     check_response, connect, cos_connect, cos_put, headers, lease_response,
-    read_json, service_address, with_retries,
+    read_json, redirect_connect, service_address, with_retries,
 )
-from .v2 import V2Client
+from .v2 import V2Client, _validate_redirect_url, is_v2_job_ready
 
 _NATIVE_SEED = 951267612
 _SAFE_FILE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,254}")
@@ -44,6 +45,19 @@ _SAFE_ARTIFACT_PATH = re.compile(
 _SHA = re.compile(r"[a-f0-9]{64}")
 _FORBIDDEN_PARAMS = {"scheduler", "steps", "num_inference_steps", "guidance",
                      "guidance_scale", "flow_shift", "readout", "prompt"}
+_V2_OUTPUT_ENDPOINTS = {
+    "motion": "/outputs/motion",
+    "motion.json": "/outputs/motion",
+    "outputs/motion": "/outputs/motion",
+    "motion.npz": "/outputs/motion?format=npz",
+    "semantics": "/outputs/semantics",
+    "semantics.json": "/outputs/semantics",
+    "outputs/semantics": "/outputs/semantics",
+    "receipt": "/outputs/receipt",
+    "receipt.json": "/outputs/receipt",
+    "outputs/receipt": "/outputs/receipt",
+    "e2e-receipt.json": "/outputs/receipt",
+}
 
 
 class EgoAnnoClient:
@@ -107,8 +121,13 @@ class EgoAnnoClient:
         )
 
     def capabilities(self):
-        """Return server E2E IMU, window, and chunk overlap capabilities."""
-        return self._json("/api/v1/annotation-jobs/capabilities")
+        """Return server capabilities (API v2 first, with 404 fallback to legacy v1)."""
+        try:
+            return self._json("/api/v2/capabilities")
+        except ClientError as exc:
+            if exc.status != 404:
+                raise
+            return self._json("/api/v1/annotation-jobs/capabilities")
 
     def preflight_metadata(
         self,
@@ -241,6 +260,12 @@ class EgoAnnoClient:
             metadata["imu_bytes"] = validated_imu.size_bytes
             metadata["imu_sha256"] = validated_imu.sha256
         params_json = load_params(params, input_mode)
+        has_calibration = (
+            input_mode == "stereo"
+            or effective_intrinsics is not None
+            or calibration is not None
+        )
+        has_imu = validated_imu is not None
         with contextlib.ExitStack() as stack:
             if normalize_fps:
                 extra_payload_bytes = len(params_json)
@@ -258,6 +283,8 @@ class EgoAnnoClient:
                         input_mode=input_mode,
                         save_dir=save_normalized_dir,
                         extra_payload_bytes=extra_payload_bytes,
+                        has_calibration=has_calibration,
+                        has_imu=has_imu,
                     )
                 )
                 left_upload = normalized.left
@@ -384,9 +411,12 @@ class EgoAnnoClient:
                 code="video_probe_failed",
             )
 
-        estimated_frames = int(round(left_info.duration_sec * 15.0))
-        if estimated_frames <= DEFAULT_MAX_FRAMES:
-            return None
+        has_calibration = (
+            input_mode == "stereo"
+            or calibration is not None
+            or _extract_effective_intrinsics(intrinsics, params) is not None
+        )
+        has_imu = validated_imu is not None
 
         if right_info is not None:
             if (left_info.width, left_info.height) != (right_info.width, right_info.height):
@@ -395,12 +425,16 @@ class EgoAnnoClient:
                     f"right ({right_info.width}x{right_info.height}) video resolutions do not match.",
                     code="stereo_media_mismatch",
                 )
-            if left_info.rotation != right_info.rotation:
-                raise ClientError(
-                    f"stereo_media_mismatch: left (rotation={left_info.rotation}°) and "
-                    f"right (rotation={right_info.rotation}°) video rotations do not match.",
-                    code="stereo_media_mismatch",
-                )
+        validate_video_rotation_policy(
+            left_info.rotation,
+            right_rotation=(right_info.rotation if right_info is not None else None),
+            has_calibration=has_calibration,
+            has_imu=has_imu,
+        )
+
+        estimated_frames = int(round(left_info.duration_sec * 15.0))
+        if estimated_frames <= DEFAULT_MAX_FRAMES:
+            return None
 
         if not normalize_fps:
             for view_info in ([left_info, right_info] if right_info is not None else [left_info]):
@@ -445,6 +479,8 @@ class EgoAnnoClient:
                     ffmpeg=ffmpeg,
                     ffprobe=ffprobe,
                     info=left_info,
+                    has_calibration=has_calibration,
+                    has_imu=has_imu,
                 )
                 chunk_src_left = norm_left
                 chunk_src_right = None
@@ -456,6 +492,8 @@ class EgoAnnoClient:
                         ffmpeg=ffmpeg,
                         ffprobe=ffprobe,
                         info=right_info,
+                        has_calibration=has_calibration,
+                        has_imu=has_imu,
                     )
                     if right_frames != total_frames:
                         raise ClientError(
@@ -617,20 +655,39 @@ class EgoAnnoClient:
         return self._json(upload_path(upload_id) + "/task")
 
     def status(self, job_id):
-        """Return the real Web status, including AR/DM stages, without synthesis."""
-        return self._json(job_path(job_id))
+        """Return real job status, preferring API v2 with 404 fallback to legacy v1."""
+        try:
+            return self._json(v2_job_path(job_id))
+        except ClientError as exc:
+            if exc.status != 404:
+                raise
+            return self._json(job_path(job_id))
 
     def wait(self, job_id, interval=10):
-        """Wait for the combined job/result, not DM-only or rendering readiness."""
-        if type(interval) not in (int, float) or not math.isfinite(interval) or interval <= 0:
+        """Wait for the job to reach a terminal ready state (supports API v2 and legacy v1)."""
+        if (
+            isinstance(interval, bool)
+            or type(interval) not in (int, float)
+            or not math.isfinite(interval)
+            or interval <= 0
+        ):
             raise ClientError("poll interval must be finite and positive")
         while True:
             data = self.status(job_id)
             print(json.dumps(data), flush=True)
             state = data.get("status")
-            if state in ("failed", "uncertain", "cancelled"):
-                raise ClientError("job ended with status={} failure_code={}".format(state, data.get("failure_code")))
-            if state == "succeeded" and data.get("result_available") is True:
+            if state in ("failed", "uncertain", "cancelled", "canceled"):
+                failure_code = data.get("failure_code")
+                if failure_code is None and isinstance(data.get("error"), dict):
+                    failure_code = data["error"].get("code")
+                raise ClientError(
+                    "job ended with status={} failure_code={}".format(state, failure_code),
+                    code=failure_code if isinstance(failure_code, str) else None,
+                )
+            if _is_v2_job_status(data):
+                if v2_job_ready(data):
+                    return data
+            elif state == "succeeded" and data.get("result_available") is True:
                 if stages_ready(data):
                     return data
             # UNKNOWN or an unfamiliar pending state is still this same job;
@@ -638,17 +695,35 @@ class EgoAnnoClient:
             time.sleep(interval)
 
     def download(self, job_id, destination="annotation.json"):
-        """Atomically download the existing Web annotation result document."""
-        self._download(job_path(job_id) + "/result", destination)
+        """Atomically download the annotation receipt/result (API v2 first, legacy v1 404 fallback)."""
+        try:
+            self._download(
+                v2_job_path(job_id) + "/outputs/receipt",
+                destination,
+                allow_v2_redirect=True,
+            )
+        except ClientError as exc:
+            if exc.status != 404:
+                raise
+            self._download(job_path(job_id) + "/result", destination)
 
     def download_all(self, job_id, directory):
-        """Download e2e-receipt.json and all available AR/DM artifacts into ``directory``."""
+        """Download receipt and all available artifacts for ``job_id`` into ``directory``."""
         os.makedirs(directory, exist_ok=True)
         downloaded = {}
-        receipt_dest = os.path.join(directory, "e2e-receipt.json")
-        self.download(job_id, receipt_dest)
-        downloaded["e2e-receipt.json"] = receipt_dest
         listing = self.results(job_id)
+        listed_names = {item["name"] for item in listing["files"]}
+        if not listing["files"]:
+            status_doc = self.status(job_id)
+            if _is_v2_job_status(status_doc):
+                raise ClientError(
+                    "job outputs are not ready yet (status={})".format(status_doc.get("status")),
+                    code="outputs_not_ready",
+                )
+        if "receipt.json" not in listed_names:
+            receipt_dest = os.path.join(directory, "e2e-receipt.json")
+            self.download(job_id, receipt_dest)
+            downloaded["e2e-receipt.json"] = receipt_dest
         for item in listing["files"]:
             name = item["name"]
             dest = os.path.join(directory, name)
@@ -660,7 +735,7 @@ class EgoAnnoClient:
         return downloaded
 
     def results(self, job_id, after=""):
-        """List real native artifacts for ``job_id`` (with legacy ``upload_id`` fallback)."""
+        """List available outputs/artifacts for ``job_id`` (API v2 first, legacy v1 404 fallback)."""
         if not isinstance(after, str) or len(after) > 4096:
             raise ClientError("invalid result-page cursor")
         if after:
@@ -668,11 +743,18 @@ class EgoAnnoClient:
             result = self._json(path)
         else:
             try:
-                result = self._json(job_path(job_id) + "/artifacts")
+                result = self._json(v2_job_path(job_id))
             except ClientError as exc:
                 if exc.status != 404:
                     raise
-                result = self._json(upload_path(job_id) + "/results")
+                try:
+                    result = self._json(job_path(job_id) + "/artifacts")
+                except ClientError as legacy_exc:
+                    if legacy_exc.status != 404:
+                        raise
+                    result = self._json(upload_path(job_id) + "/results")
+            if _is_v2_job_status(result):
+                return {"files": _v2_outputs_to_files(result), "next": ""}
         files, next_page = result.get("files"), result.get("next", "")
         if not isinstance(files, list) or len(files) > 10000:
             raise ClientError("invalid native result index")
@@ -694,15 +776,14 @@ class EgoAnnoClient:
                           for item in files], "next": next_page}
 
     def download_artifact(self, job_id, name, destination, *, sha256=None, expected_bytes=None):
-        """Download one native result via a fresh 307 COS grant, verify bytes/SHA.
+        """Download one output/artifact via a fresh 307 COS grant, preserving destination on failure.
 
-        Accepts ``job_id`` (calling ``/api/v1/annotation-jobs/{job_id}/artifacts/{name}``)
-        and falls back gracefully to legacy ``/uploads/{id}/results/{name}`` on 404.
-        Accepts both flat aliases (``dm-native-result.json``, ``ar-wgo.json``) and
-        receipt paths (``dm/native-result.json``, ``ar/wgo.json``).
-        Optional index metadata must match the grant. SHA256 is mandatory on
-        this direct-storage path; a missing/mismatched hash preserves the old
-        destination. No key, cookie, custom Web CA, or headers cross origins.
+        For API v2 output names (``motion.json``, ``motion.npz``, ``semantics.json``,
+        ``receipt.json`` and their ``outputs/*`` aliases), queries
+        ``/api/v2/jobs/{job_id}/outputs/*`` first with 404 fallback to legacy v1
+        ``/api/v1/annotation-jobs/{job_id}/artifacts/{name}`` and
+        ``/uploads/{id}/results/{name}``. Optional index metadata must match the
+        grant. No key, cookie, custom Web CA, or headers cross origins.
         """
         if not isinstance(name, str) or not _SAFE_ARTIFACT_PATH.fullmatch(name):
             raise ClientError("invalid native artifact name")
@@ -710,6 +791,20 @@ class EgoAnnoClient:
             raise ClientError("invalid expected artifact SHA256")
         if expected_bytes is not None and (type(expected_bytes) is not int or expected_bytes < 0):
             raise ClientError("invalid expected artifact byte count")
+        v2_suffix = _V2_OUTPUT_ENDPOINTS.get(name)
+        if v2_suffix is not None:
+            try:
+                self._download(
+                    v2_job_path(job_id) + v2_suffix,
+                    destination,
+                    expected_sha=sha256,
+                    expected_bytes=expected_bytes,
+                    allow_v2_redirect=True,
+                )
+                return
+            except ClientError as exc:
+                if exc.status != 404:
+                    raise
         try:
             self._download(job_path(job_id) + "/artifacts/" + name, destination,
                            native=True, expected_sha=sha256, expected_bytes=expected_bytes)
@@ -736,7 +831,16 @@ class EgoAnnoClient:
             pending_message="Server rendering is pending; server-side rendering is retired (use local `anneal render`).",
         )
 
-    def _download(self, path, destination, native=False, expected_sha=None, expected_bytes=None, pending_message=None):
+    def _download(
+        self,
+        path,
+        destination,
+        native=False,
+        expected_sha=None,
+        expected_bytes=None,
+        pending_message=None,
+        allow_v2_redirect=False,
+    ):
         def attempt():
             conn = self._connect()
             storage = None
@@ -746,20 +850,30 @@ class EgoAnnoClient:
                 if response.status == 202 and pending_message:
                     raise ClientError(pending_message)
                 sha, size = expected_sha, expected_bytes
-                if response.status == 307:
+                if response.status == 307 or (
+                    allow_v2_redirect and response.status in (302, 303, 307, 308)
+                ):
                     location = response.getheader("Location")
                     grant_sha = response.getheader("X-Content-Sha256")
                     grant_size = response.getheader("X-Content-Bytes")
-                    if grant_sha is None or not _SHA.fullmatch(grant_sha):
-                        raise ClientError("native download grant is missing a valid SHA256")
-                    if (grant_size is None or not grant_size.isascii() or not grant_size.isdigit()
-                            or len(grant_size) > 20):
-                        raise ClientError("native download grant is missing a valid byte count")
-                    grant_size = int(grant_size)
-                    if (sha is not None and sha != grant_sha) or (size is not None and size != grant_size):
-                        raise ClientError("native result grant does not match the expected artifact")
-                    sha, size = grant_sha, grant_size
-                    storage, target = cos_connect(location, "GET")
+                    if grant_sha is not None or grant_size is not None or not allow_v2_redirect:
+                        if grant_sha is None or not _SHA.fullmatch(grant_sha):
+                            raise ClientError("native download grant is missing a valid SHA256")
+                        if (grant_size is None or not grant_size.isascii() or not grant_size.isdigit()
+                                or len(grant_size) > 20):
+                            raise ClientError("native download grant is missing a valid byte count")
+                        grant_size = int(grant_size)
+                        if (sha is not None and sha != grant_sha) or (size is not None and size != grant_size):
+                            raise ClientError("native result grant does not match the expected artifact")
+                        sha, size = grant_sha, grant_size
+                        storage, target = cos_connect(location, "GET")
+                    else:
+                        if not location:
+                            raise ClientError(
+                                "download redirect is missing Location header",
+                                status=response.status,
+                            )
+                        storage, target = _open_v2_redirect_connection(location)
                     headers(storage, "GET", target, None)
                     response = storage.getresponse()
                     if response.status != 200:
@@ -925,6 +1039,47 @@ def parse_key(idempotency_key):
 
 def job_path(job_id):
     return "/api/v1/annotation-jobs/" + str(uuid.UUID(job_id))
+
+
+def v2_job_path(job_id):
+    return "/api/v2/jobs/" + str(uuid.UUID(job_id))
+
+
+def _is_v2_job_status(data):
+    return isinstance(data, dict) and (
+        data.get("schema") == "anneal.job.v2"
+        or (isinstance(data.get("progress"), dict) and isinstance(data.get("billing"), dict))
+    )
+
+
+def v2_job_ready(data):
+    """Return True when an API v2 job status is succeeded, completed, settled, and outputs-ready."""
+    return _is_v2_job_status(data) and is_v2_job_ready(data)
+
+
+def _v2_outputs_to_files(data):
+    outputs = data.get("outputs")
+    if outputs is None:
+        return []
+    if not isinstance(outputs, dict):
+        raise ClientError("invalid v2 job outputs")
+    files = []
+    for key, name, rel_path in (
+        ("motion_url", "motion.json", "outputs/motion"),
+        ("semantics_url", "semantics.json", "outputs/semantics"),
+        ("receipt_url", "receipt.json", "outputs/receipt"),
+    ):
+        url = outputs.get(key)
+        if url is None:
+            continue
+        if not isinstance(url, str) or not url:
+            raise ClientError("invalid v2 job outputs")
+        files.append({"name": name, "path": rel_path})
+    return files
+
+
+def _open_v2_redirect_connection(location):
+    return redirect_connect(_validate_redirect_url(location))
 
 
 def upload_path(upload_id):

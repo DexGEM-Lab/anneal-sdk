@@ -36,6 +36,8 @@ GRAVITY_HARD_MIN_M_S2 = 5.0
 GRAVITY_HARD_MAX_M_S2 = 20.0
 GRAVITY_WARN_MIN_M_S2 = 9.67
 GRAVITY_WARN_MAX_M_S2 = 9.88
+GRAVITY_INVERTED_FY_MIN_M_S2 = 5.0
+GRAVITY_INVERTED_RATIO_MIN = 0.5
 
 _ROTATION_ABS_TOL = 1e-5
 _COVERAGE_TOL_S = 1e-6
@@ -322,6 +324,51 @@ def _validate_rotation_3x3(matrix: Any, name: str) -> List[List[float]]:
     return r
 
 
+def _extract_valid_rotation_3x3(matrix: Any) -> Optional[List[List[float]]]:
+    if not isinstance(matrix, list) or len(matrix) not in (3, 4):
+        return None
+    if any(not isinstance(row, list) or len(row) not in (3, 4) for row in matrix[:3]):
+        return None
+    top3 = [[row[c] for c in range(3)] for row in matrix[:3]]
+    try:
+        return _validate_rotation_3x3(top3, "rotation")
+    except ImuValidationError:
+        return None
+
+
+def _maybe_gravity_inversion_warning(
+    rot: Optional[List[List[float]]],
+    acc_xyz: Sequence[Tuple[float, float, float]],
+    acc_norm_median: float,
+) -> Optional[Dict[str, str]]:
+    """Emit a non-blocking warning when camera +Y sees strong positive specific force."""
+    if (
+        rot is None
+        or not acc_xyz
+        or not math.isfinite(acc_norm_median)
+        or acc_norm_median <= 0.0
+    ):
+        return None
+    r10, r11, r12 = rot[1][0], rot[1][1], rot[1][2]
+    fy_vals = [r10 * ax + r11 * ay + r12 * az for ax, ay, az in acc_xyz]
+    fy_median = float(statistics.median(fy_vals))
+    fy_ratio = fy_median / acc_norm_median
+    if fy_median > GRAVITY_INVERTED_FY_MIN_M_S2 and fy_ratio > GRAVITY_INVERTED_RATIO_MIN:
+        return {
+            "code": "imu_gravity_inverted",
+            "severity": "warning",
+            "field": "imu.acc",
+            "message": (
+                f"Median accelerometer specific force in camera +Y is +{fy_median:.2f} m/s^2 "
+                f"(norm ratio {fy_ratio:.2f}), which indicates the camera may be mounted "
+                "upside-down (180 deg) under standard specific-force convention "
+                "(+Y down expects negative fy). Verify video upright orientation and "
+                "camera-IMU extrinsics."
+            ),
+        }
+    return None
+
+
 def _validate_calib_info(raw_text: str) -> Tuple[Dict[str, Any], float, Dict[str, float]]:
     try:
         calib = json.loads(raw_text)
@@ -541,6 +588,16 @@ def parse_imu_npz(raw: bytes) -> Dict[str, Any]:
                 ),
             }
         )
+    cam_rot = _extract_valid_rotation_3x3(
+        calib_info.get("T_camera_imu")
+    ) or _extract_valid_rotation_3x3(calib_info.get("R_imu_to_head"))
+    grav_inv_warn = _maybe_gravity_inversion_warning(
+        cam_rot,
+        [(r[1], r[2], r[3]) for r in acc],
+        acc_norm_median,
+    )
+    if grav_inv_warn is not None:
+        warnings.append(grav_inv_warn)
 
     has_negative_timestamps = t_start < 0.0 or gyro[0][0] < 0.0 or acc[0][0] < 0.0
     lead_s = t_start - max(gyro[0][0], acc[0][0])
@@ -666,6 +723,7 @@ def _validate_imu_json(raw: bytes) -> Dict[str, Any]:
     if not isinstance(samples, list) or len(samples) < 2 or len(samples) > 100_000:
         raise ImuValidationError("samples must contain 2..100000 items", code="invalid_imu")
     times: List[float] = []
+    acc_xyz: List[Tuple[float, float, float]] = []
     acc_norms: List[float] = []
     acc_scale = 9.80665 if doc["accelerometer_unit"] == "g" else 1.0
     for idx, sample in enumerate(samples):
@@ -697,6 +755,7 @@ def _validate_imu_json(raw: bytes) -> Dict[str, Any]:
         ax, ay, az = (_finite_number(v, "accelerometer") * acc_scale for v in acc)
         for v in gyro:
             _finite_number(v, "gyroscope")
+        acc_xyz.append((ax, ay, az))
         acc_norms.append(math.hypot(ax, ay, az))
 
     span = times[-1] - times[0]
@@ -728,6 +787,10 @@ def _validate_imu_json(raw: bytes) -> Dict[str, Any]:
                 ),
             }
         )
+    cam_rot = _extract_valid_rotation_3x3(t_mat)
+    grav_inv_warn = _maybe_gravity_inversion_warning(cam_rot, acc_xyz, acc_norm_median)
+    if grav_inv_warn is not None:
+        warnings.append(grav_inv_warn)
     return {
         "schema": IMU_JSON_SCHEMA,
         "measured_rate_hz": measured_rate_hz,

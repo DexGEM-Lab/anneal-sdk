@@ -939,6 +939,7 @@ def slice_video_chunk_ffmpeg(
     start_frame: int,
     frame_count: int,
     fps: int = 15,
+    bake_rotation: bool = True,
 ) -> None:
     """Extract an exact ``fps`` CFR frame window ``[start_frame, start_frame + frame_count)``.
 
@@ -961,30 +962,37 @@ def slice_video_chunk_ffmpeg(
         "-y",
         "-protocol_whitelist",
         "file,pipe",
-        "-noautorotate",
-        "-i",
-        str(src.resolve()),
-        "-map",
-        "0:v:0",
-        "-vf",
-        vf,
-        "-r",
-        str(fps),
-        "-video_track_timescale",
-        "15360",
-        "-c:v",
-        "libx264",
-        "-preset",
-        "veryfast",
-        "-crf",
-        "18",
-        "-pix_fmt",
-        "yuv420p",
-        "-movflags",
-        "+faststart",
-        "-an",
-        str(dst.resolve()),
     ]
+    if not bake_rotation:
+        cmd.append("-noautorotate")
+    cmd.extend(
+        [
+            "-i",
+            str(src.resolve()),
+            "-map",
+            "0:v:0",
+            "-vf",
+            vf,
+            "-r",
+            str(fps),
+            "-video_track_timescale",
+            "15360",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "veryfast",
+            "-crf",
+            "18",
+            "-pix_fmt",
+            "yuv420p",
+            "-movflags",
+            "+faststart",
+            "-an",
+        ]
+    )
+    if bake_rotation:
+        cmd.extend(["-metadata:s:v:0", "rotate="])
+    cmd.append(str(dst.resolve()))
     completed = subprocess.run(
         cmd,
         stdin=subprocess.DEVNULL,

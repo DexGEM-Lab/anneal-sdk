@@ -88,7 +88,7 @@ def test_cli_version_flags(capsys):
             cli.main([flag])
         assert exc.value.code == 0
         out = capsys.readouterr().out.strip()
-        assert out == f"anneal {ego_anno.__version__}" == "anneal 1.1.0"
+        assert out == f"anneal {ego_anno.__version__}" == "anneal 1.1.1"
 
 
 def test_cli_normalize_flags_and_mutual_exclusion(monkeypatch):
@@ -469,7 +469,9 @@ def test_transcode_command_includes_security_and_geometry_flags(tmp_path):
     idx_i = cmd.index("-i")
     assert "-protocol_whitelist" in cmd[:idx_i]
     assert cmd[cmd.index("-protocol_whitelist") + 1] == "file,pipe"
-    assert "-noautorotate" in cmd[:idx_i]
+    assert "-noautorotate" not in cmd[:idx_i]
+    assert "-metadata:s:v:0" in cmd[idx_i:]
+    assert cmd[cmd.index("-metadata:s:v:0") + 1] == "rotate="
     assert "-n" in cmd[:idx_i]
     assert "-y" not in cmd
     assert cmd[idx_i + 1] == str(src.resolve())
@@ -482,6 +484,12 @@ def test_transcode_command_includes_security_and_geometry_flags(tmp_path):
     assert "-threads" in pre_i and pre_i[pre_i.index("-threads") + 1] == "2"
     assert "-filter_threads" in post_i and post_i[post_i.index("-filter_threads") + 1] == "2"
     assert "-threads" in post_i and post_i[post_i.index("-threads") + 1] == "2"
+    # Opt-out bake_rotation=False preserves -noautorotate without rotate= strip
+    cmd_no_bake = media._build_transcode_command(
+        "/usr/bin/ffmpeg", src, dst, threads=2, cfr_flag=["-fps_mode", "cfr"], bake_rotation=False
+    )
+    assert "-noautorotate" in cmd_no_bake[:cmd_no_bake.index("-i")]
+    assert "-metadata:s:v:0" not in cmd_no_bake
 
 
 @requires_ffmpeg
@@ -508,8 +516,8 @@ def test_multi_video_stream_transcodes_v0_only(tmp_path):
 
 
 @requires_ffmpeg
-def test_display_rotation_preserved_without_autorotate_and_stereo_rotation_mismatch_rejected(tmp_path):
-    """Blocking #2: -noautorotate preserves coded dimensions; stereo rotation conflict rejected."""
+def test_display_rotation_baked_upright_uncalibrated_and_calibrated_or_mismatch_rejected(tmp_path):
+    """Option A: uncalibrated mono bakes upright to 0 deg; stereo mismatch/calibrated rotated rejected."""
     ffmpeg = shutil.which("ffmpeg")
     assert ffmpeg is not None
     base = _make_cfr_mp4(tmp_path / "base_30.mp4", fps="30", duration=3.0, size="160x120", color="blue")
@@ -527,19 +535,32 @@ def test_display_rotation_preserved_without_autorotate_and_stereo_rotation_misma
     assert (info.width, info.height) == (160, 120)
     assert info.rotation == 90
 
-    # Mono must preserve exact coded 160x120 geometry (never silently swap to 120x160!)
+    # Uncalibrated mono bakes upright (160x120 rot90 -> 120x160 rot0) and clears metadata
     with media.normalize_for_submit(rot90, input_mode="mono", stderr=io.StringIO()) as res:
         assert res.reencoded is True
-        assert (res.views[0].width, res.views[0].height) == (160, 120)
+        assert (res.views[0].width, res.views[0].height) == (120, 160)
         strict = media._probe_strict_cfr_15(res.left, shutil.which("ffprobe"))
         assert strict is not None and strict["valid_preflight"] is True
-        assert (strict["width"], strict["height"]) == (160, 120)
+        assert (strict["width"], strict["height"]) == (120, 160)
+        assert strict["rotation"] == 0
+
+    # Calibrated mono or IMU with non-zero rotation must fail upfront with unsupported_video_rotation
+    with mock.patch.object(media, "_transcode_to_15fps_cfr", side_effect=AssertionError("must fail upfront")):
+        with pytest.raises(MediaNormalizationError) as exc_cal:
+            media.normalize_for_submit(rot90, input_mode="mono", has_calibration=True)
+    assert exc_cal.value.code == "unsupported_video_rotation"
 
     # Stereo with mismatched display rotation metadata (90 vs 0) must fail upfront
     with mock.patch.object(media, "_transcode_to_15fps_cfr", side_effect=AssertionError("must fail upfront")):
         with pytest.raises(MediaNormalizationError, match="rotation") as exc:
             media.normalize_for_submit(rot90, base, input_mode="stereo")
     assert exc.value.code == "stereo_media_mismatch"
+
+    # Stereo with matching non-zero rotation (90 vs 90) must fail upfront with unsupported_video_rotation
+    with mock.patch.object(media, "_transcode_to_15fps_cfr", side_effect=AssertionError("must fail upfront")):
+        with pytest.raises(MediaNormalizationError) as exc_st:
+            media.normalize_for_submit(rot90, rot90, input_mode="stereo")
+    assert exc_st.value.code == "unsupported_video_rotation"
 
 
 @requires_ffmpeg
