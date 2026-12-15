@@ -279,7 +279,10 @@ def reconstruct_body(
     pitch = np.arcsin(np.clip(-rotations[:, 2, 2], -1.0, 1.0))
     raw_f = np.empty((n, 3), dtype=np.float64)
     for i in range(n):
-        v = rotations[i, :, 2] - rotations[i, :, 1]
+        # Smooth pitch-safe horizontal forward: R[:,2] + R[2,2]*R[:,1] has horizontal
+        # magnitude (cos(a) + sin^2(a)) >= 1 for all pitch angles in [-90, +90] deg
+        # and never flips 180 deg when gazing upward (> +45 deg).
+        v = rotations[i, :, 2] + float(rotations[i, 2, 2]) * rotations[i, :, 1]
         raw_f[i] = nrm((v[0], v[1], 0.0), (0.0, 1.0, 0.0))
     fwd_smooth = _smooth_vectors(raw_f, 8.0 * k)
     fwd = np.asarray([nrm((row[0], row[1], 0.0), (0.0, 1.0, 0.0)) for row in fwd_smooth], dtype=np.float64)

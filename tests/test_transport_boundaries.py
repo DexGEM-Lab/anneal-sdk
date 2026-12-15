@@ -70,7 +70,7 @@ def test_web_result_307_retries_truncation_with_fresh_owner_grant_atomically(net
     assert destination.read_bytes() == data
     assert list(tmp_path.iterdir()) == [destination]
     assert len(opened) == 4
-    assert opened[0][1].writes[0] == ("request", "GET", "/api/v1/annotation-jobs/" + JOB + "/result")
+    assert opened[0][1].writes[0] == ("request", "GET", "/api/v2/jobs/" + JOB + "/outputs/receipt")
     assert all(not any(w[:2] == ("header", "Authorization") for w in c.writes)
                for host, c, _ in opened if host == COS_HOST)
 

@@ -28,7 +28,7 @@ from .meta_validation import (
 from .transport import ClientError, PinError, RetryableError
 from .v2 import V2Client
 
-__version__ = "1.1.0"
+__version__ = "1.1.1"
 
 __all__ = [
     "AnnealClient",

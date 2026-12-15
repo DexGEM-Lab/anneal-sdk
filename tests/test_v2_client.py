@@ -7,7 +7,9 @@ from pathlib import Path
 from unittest import mock
 
 import anneal
+import pytest
 from anneal.rendering import labels as render_labels
+from anneal.transport import ClientError
 from anneal.v2 import V2Client
 
 
@@ -114,7 +116,10 @@ def test_v2_client_submit_wait_cancel_and_downloads(tmp_path: Path) -> None:
     }
     calls: list[tuple[str, str, bytes | None]] = []
 
-    def _fake_connect(_origin: str, ca_file: str | None = None) -> _FakeConnection:
+    def _fake_connect(
+        _origin: str, ca_file: str | None = None, timeout: float = 120.0
+    ) -> _FakeConnection:
+        assert timeout == 120.0
         return _FakeConnection(routes, calls)
 
     client = anneal.Client("test-key-12345")
@@ -323,7 +328,10 @@ def test_v2_downloads_follow_307_redirects_without_forwarding_authorization() ->
     }
     recorded: list[dict[str, object]] = []
 
-    def _fake_connect(origin: str, ca_file: str | None = None) -> _RecordingConnection:
+    def _fake_connect(
+        origin: str, ca_file: str | None = None, timeout: float = 120.0
+    ) -> _RecordingConnection:
+        assert timeout == 120.0
         return _RecordingConnection(origin, ca_file, routes, recorded)
 
     client = V2Client("secret-api-key", url=api_origin, ca="/tmp/custom-ca.pem")
@@ -352,3 +360,131 @@ def test_v2_downloads_follow_307_redirects_without_forwarding_authorization() ->
             client.download_semantics("job_creds")
         with pytest.raises(ClientError, match="maximum redirect"):
             client.download_semantics("job_loop")
+
+
+def test_v2_client_https_connection_forwards_custom_timeout() -> None:
+    """Custom V2Client(timeout=...) must reach http.client.HTTPSConnection on HTTPS origins."""
+    from anneal import transport
+
+    captured: list[dict[str, object]] = []
+
+    class _SpyHTTPSConnection:
+        def __init__(self, host: str, port: int, *, context: object, timeout: float) -> None:
+            self.closed = False
+            captured.append({"host": host, "port": port, "context": context, "timeout": timeout})
+
+        def connect(self) -> None:
+            captured[-1]["connected"] = True
+
+        def close(self) -> None:
+            self.closed = True
+
+    client = V2Client(
+        "secret-api-key",
+        url="https://anneal.example.com",
+        ca="/tmp/custom-ca.pem",
+        timeout=600.0,
+    )
+    with (
+        mock.patch("anneal.transport.ssl.create_default_context", return_value="ctx") as mock_ctx,
+        mock.patch("anneal.transport.http.client.HTTPSConnection", side_effect=_SpyHTTPSConnection),
+    ):
+        # API origin uses custom CA and forwards timeout=600.0
+        conn_api = client._open_connection("https://anneal.example.com", use_custom_ca=True)
+        assert isinstance(conn_api, _SpyHTTPSConnection)
+        assert captured[-1]["host"] == "anneal.example.com"
+        assert captured[-1]["port"] == 443
+        assert captured[-1]["timeout"] == 600.0
+        assert captured[-1]["connected"] is True
+        mock_ctx.assert_called_with(cafile="/tmp/custom-ca.pem")
+
+        # External COS origin omits custom CA but still forwards timeout=600.0
+        conn_cos = client._open_connection(
+            "https://bucket.cos.ap-beijing.myqcloud.com",
+            use_custom_ca=False,
+        )
+        assert isinstance(conn_cos, _SpyHTTPSConnection)
+        assert captured[-1]["host"] == "bucket.cos.ap-beijing.myqcloud.com"
+        assert captured[-1]["timeout"] == 600.0
+        mock_ctx.assert_called_with(cafile=None)
+
+        # Direct transport.connect() keeps default timeout=120 when omitted
+        conn_default = transport.connect("https://anneal.example.com")
+        assert isinstance(conn_default, _SpyHTTPSConnection)
+        assert captured[-1]["timeout"] == 120
+
+
+@pytest.mark.parametrize("bad_timeout", [0, -10, False, True, float("nan"), float("inf")])
+def test_v2_client_and_connect_reject_invalid_timeout(bad_timeout: object) -> None:
+    from anneal import transport
+
+    with pytest.raises(ClientError, match="timeout"):
+        V2Client("secret-api-key", timeout=bad_timeout)  # type: ignore[arg-type]
+    with pytest.raises(ClientError, match="timeout"):
+        transport.connect("https://anneal.example.com", timeout=bad_timeout)  # type: ignore[arg-type]
+
+
+def test_v2_wait_job_polls_until_completed_settled_and_outputs_ready(monkeypatch) -> None:
+    from anneal import v2 as v2_mod
+
+    snapshots = [
+        {
+            "schema": "anneal.job.v2",
+            "job_id": "job_wait",
+            "status": "succeeded",
+            "progress": {"stage": "finalizing", "percent": 95},
+            "billing": {"status": "reserved"},
+            "outputs": {
+                "motion_url": "/api/v2/jobs/job_wait/outputs/motion",
+                "semantics_url": "/api/v2/jobs/job_wait/outputs/semantics",
+                "receipt_url": "/api/v2/jobs/job_wait/outputs/receipt",
+            },
+        },
+        {
+            "schema": "anneal.job.v2",
+            "job_id": "job_wait",
+            "status": "succeeded",
+            "progress": {"stage": "completed", "percent": 100},
+            "billing": {"status": "reserved"},
+            "outputs": {
+                "motion_url": "/api/v2/jobs/job_wait/outputs/motion",
+                "semantics_url": "/api/v2/jobs/job_wait/outputs/semantics",
+                "receipt_url": "/api/v2/jobs/job_wait/outputs/receipt",
+            },
+        },
+        {
+            "schema": "anneal.job.v2",
+            "job_id": "job_wait",
+            "status": "succeeded",
+            "progress": {"stage": "completed", "percent": 100},
+            "billing": {"status": "settled"},
+            "outputs": {
+                "motion_url": None,
+                "semantics_url": "/api/v2/jobs/job_wait/outputs/semantics",
+                "receipt_url": "/api/v2/jobs/job_wait/outputs/receipt",
+            },
+        },
+        {
+            "schema": "anneal.job.v2",
+            "job_id": "job_wait",
+            "status": "succeeded",
+            "progress": {"stage": "completed", "percent": 100},
+            "billing": {"status": "settled"},
+            "outputs": {
+                "motion_url": "/api/v2/jobs/job_wait/outputs/motion",
+                "semantics_url": "/api/v2/jobs/job_wait/outputs/semantics",
+                "receipt_url": "/api/v2/jobs/job_wait/outputs/receipt",
+            },
+        },
+    ]
+    client = V2Client("secret-api-key")
+    monkeypatch.setattr(client, "get_job", mock.Mock(side_effect=snapshots))
+    monkeypatch.setattr(v2_mod.time, "sleep", lambda _s: None)
+    result = client.wait_job("job_wait", interval=0.01, timeout=10.0)
+    assert result == snapshots[-1]
+    assert client.get_job.call_count == len(snapshots)
+
+    # Demo free jobs also finish once completed and outputs-ready
+    demo_doc = dict(snapshots[-1], billing={"status": "demo_free"})
+    monkeypatch.setattr(client, "get_job", mock.Mock(return_value=demo_doc))
+    assert client.wait_job("job_wait", interval=0.01, timeout=10.0) == demo_doc

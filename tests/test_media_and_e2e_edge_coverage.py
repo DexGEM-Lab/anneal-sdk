@@ -92,7 +92,7 @@ def test_probe_error_envelopes(monkeypatch, result, error):
     assert parsed == ({} if not error else None)
 
 
-@pytest.mark.parametrize("rotation", [0, 90, -90, 180])
+@pytest.mark.parametrize("rotation", [90, -90, 180])
 def test_stream_metadata_fallbacks(monkeypatch, tmp_path, rotation):
     path = tmp_path / "odd.mp4"
     path.write_bytes(b"fake")
@@ -105,6 +105,24 @@ def test_stream_metadata_fallbacks(monkeypatch, tmp_path, rotation):
     assert info.start_time_frac == Fraction(-1, 10)
     assert info.rotation == rotation % 360
     assert info.effective_fps == 15
+
+
+def test_stream_rotation_zero_side_data_does_not_mask_tags_rotate(monkeypatch, tmp_path):
+    """Cross-repo alignment (cosmos-dgl#160): side_data rotation=0 must not mask non-zero tags.rotate."""
+    path = tmp_path / "conflict.mp4"
+    path.write_bytes(b"fake")
+    data = {"streams": [{"width": 640, "height": 480, "avg_frame_rate": "15/1",
+        "time_base": "1/1000", "duration_ts": "3000", "start_pts": "0",
+        "side_data_list": [{"rotation": 0}], "tags": {"rotate": 90}}]}
+    monkeypatch.setattr(media, "_run_bounded_json_probe", lambda *a, **k: (data, ""))
+    info = media.probe_stream(path, "fake")
+    assert info.rotation == 90
+
+    data_zero = {"streams": [{"width": 640, "height": 480, "avg_frame_rate": "15/1",
+        "time_base": "1/1000", "duration_ts": "3000", "start_pts": "0",
+        "side_data_list": [{"rotation": 0}], "tags": {"rotate": 0}}]}
+    monkeypatch.setattr(media, "_run_bounded_json_probe", lambda *a, **k: (data_zero, ""))
+    assert media.probe_stream(path, "fake").rotation == 0
 
 
 @pytest.mark.parametrize("key", media._STEREO_MATCH_KEYS)
